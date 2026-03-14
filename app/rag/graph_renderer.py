@@ -1,21 +1,15 @@
-"""
-图谱查询结果渲染器
+"""图谱查询结果渲染器：把 Neo4j 的结构化结果拼成自然语言答案。
 
-功能：
-- renderGraphAnswer: 顶层路由（GRAPH_THEN_EVIDENCE vs GRAPH_ONLY）
-- renderAdjacency: 相邻章节渲染
-- renderChildren: 子章节列表渲染
-- renderGraphThenEvidence: item 命中 + section 内容回退
-- formatItem: 编号项格式化
-"""
+顶层入口是 GraphAnswerRenderer.render_graph_answer，其余 render_* 负责相邻章节、子章节
+与 item 命中的分场景渲染。"""
 
 from app.rag.graph.models import GraphItem, GraphQueryResult, GraphSection
 
 
 class GraphAnswerRenderer:
     """
-     将 Neo4j 返回的结构化 JSON 数据，渲染为自然语言文本。
-     """
+    将 Neo4j 返回的结构化 JSON 数据，渲染为自然语言文本。
+    """
 
     def render_graph_answer(
         self,
@@ -122,25 +116,3 @@ class GraphAnswerRenderer:
         return any(
             kw in question for kw in ["包含哪些章节", "都包含哪些章节", "有哪些小节", "有哪些章节"]
         )
-
-    @staticmethod
-    def render_tree(tree_data: GraphQueryResult | None) -> str:
-        if not tree_data:
-            return "未找到相关的文档结构树信息。"
-        doc = tree_data.doc
-        sections = tree_data.sections
-        title = doc.get("title", "未知文档")
-        doc_id = doc.get("doc_id", "")
-        lines = [f"【{title}】(ID: {doc_id}) 的结构如下："]
-        for idx, s in enumerate(sections, 1):
-            lines.append(f"{idx}. {s.title or '未命名章节'}")
-        return "\n".join(lines)
-
-    @staticmethod
-    def render_path(path_data: list[GraphSection] | None) -> str:
-        if not path_data:
-            return "未找到相关联的路径节点。"
-        lines = ["关联的章节节点有："]
-        for p in path_data:
-            lines.append(f" - {p.title or '未命名章节'}")
-        return "\n".join(lines)
