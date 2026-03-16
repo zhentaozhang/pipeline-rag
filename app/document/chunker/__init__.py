@@ -1,3 +1,5 @@
+"""分块子包：递归、语义、结构与 LLM 分块策略。"""
+
 from app.document.chunker.config import ChunkConfig
 from app.document.chunker.llm import LLMChunker
 from app.document.chunker.models import Chunk, ChunkStrategyType
