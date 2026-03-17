@@ -1,3 +1,5 @@
+"""结构抽取的枚举与中间数据结构。"""
+
 from dataclasses import dataclass, field
 from enum import StrEnum
 
