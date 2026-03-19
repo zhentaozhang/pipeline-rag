@@ -1,3 +1,5 @@
+"""事件总线的发布/订阅实现。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -57,16 +59,17 @@ class EventBus:
             except TimeoutError:
                 logger.warning(
                     "eventbus.listener_timed_out",
-                    event=event.name,
+                    event_name=event.name,
                     listener=getattr(listener, "__name__", None),
                 )
             except Exception:
                 logger.exception(
                     "eventbus.listener_failed",
-                    event=event.name,
+                    event_name=event.name,
                     listener=getattr(listener, "__name__", None),
                 )
 
         await asyncio.gather(*[safe_call(fn) for fn in to_call])
+
 
 bus: EventBus = EventBus()
