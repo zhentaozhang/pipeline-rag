@@ -1,16 +1,10 @@
-"""
-形式化对话状态机
+"""形式化对话状态机：ConversationState 枚举 + 转换守卫 + 观测钩子。
 
-定义 ConversationState 枚举和 ConversationStateMachine 类，
-为对话生命周期提供显式状态转换、转换守卫和观测钩子。
+用法::
 
-用法:
     sm = ConversationStateMachine()
     sm.transition(ConversationState.LOCK_ACQUIRED)
     sm.assert_state(ConversationState.REGISTERED, ConversationState.PREPARED)
-    print(sm.state)  # ConversationState.LOCK_ACQUIRED
-    print(sm.elapsed_ms_in_state)  # int
-    print(sm.transition_count)  # int
 """
 
 from __future__ import annotations
@@ -122,6 +116,10 @@ class ConversationStateMachine:
     def state(self) -> ConversationState:
         return self._state
 
+    @property
+    def transition_count(self) -> int:
+        return self._transition_count
+
     # ── 钩子注册 ────────────────────────────────────────────────────
 
     def on_enter(self, state: ConversationState, hook: Callable) -> None:
@@ -229,8 +227,7 @@ def _emit_eventbus_transition(
     **kwargs: Any,
 ) -> None:
     try:
-        import asyncio
-
+        from app.common.background import spawn_background
         from app.eventbus.bus import bus
 
         event = Event(
@@ -242,9 +239,12 @@ def _emit_eventbus_transition(
                 metadata=kwargs,
             ),
         )
-        loop = asyncio.get_running_loop()
-        loop.create_task(bus.emit(event))
+        # 用 spawn_background 而不是 loop.create_task：Task 只被事件循环弱引用，
+        # 裸 create_task 返回的对象没人持有，可能在 emit 完成前被 GC。
+        spawn_background(lambda: bus.emit(event), name="state.transition")
     except RuntimeError:
-        pass
+        # 没有运行中的事件循环（同步上下文/测试）：状态转移本身已完成，
+        # 事件只是旁路，跳过即可，但记 debug 便于排查"为什么没收到事件"。
+        logger.debug("eventbus.no_running_loop", from_state=str(old_state), to_state=str(new_state))
     except Exception:
         logger.exception("eventbus._emit_transition_failed")
