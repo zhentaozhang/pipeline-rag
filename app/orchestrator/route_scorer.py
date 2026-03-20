@@ -1,3 +1,5 @@
+"""路由候选打分与聚合（域、主题、文档）。"""
+
 from __future__ import annotations
 
 import decimal
@@ -5,7 +7,7 @@ import math
 import re
 from decimal import ROUND_HALF_UP
 
-from app.common.text_utils import normalize_text
+from app.common.text import normalize_text
 from app.orchestrator.models import (
     DocumentRouteCandidate,
     KnowledgeRouteDecision,
@@ -93,7 +95,7 @@ class RouteScorer:
         score = 0.0
         matched: list[str] = []
         for term in terms:
-            if any(existing in term for existing in matched):
+            if any(term in existing for existing in matched):
                 continue
             if term in normalized_content:
                 matched.append(term)
