@@ -1,3 +1,5 @@
+"""追踪域数据结构（Trace / SpanContext / Score）。"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
