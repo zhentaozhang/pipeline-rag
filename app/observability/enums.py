@@ -1,3 +1,5 @@
+"""追踪相关枚举（SpanKind、SpanStatus）。"""
+
 from __future__ import annotations
 
 from enum import StrEnum
