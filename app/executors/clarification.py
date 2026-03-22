@@ -5,10 +5,10 @@
 
 from collections.abc import AsyncIterator
 
-from app.chat.schema import ExecutionPlan
 from app.chat.task_info import ChatTaskInfo
 from app.common.enums import ExecutionMode
 from app.common.sse import SSEEventType, sse_event
+from app.contracts import ExecutionPlan
 from app.executors.base import ConversationExecutor
 
 
@@ -36,7 +36,6 @@ class ClarificationExecutor(ConversationExecutor):
             )
         )
         clarification_reason = "" if plan is None else (plan.clarification_reason or "")
-
 
         if self.task.debug_trace is not None and clarification_reason:
             self.task.debug_trace.retrieval_notes.append(clarification_reason)
