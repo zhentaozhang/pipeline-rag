@@ -1,3 +1,5 @@
+"""管理端接口的请求/响应模型（文档、知识域、策略、评测等）。"""
+
 from pydantic import Field
 
 from app.api.schemas.response import CamelModel
@@ -331,3 +333,48 @@ class RouteTracePageResponse(CamelModel):
     page_no: int = 1
     page_size: int = 20
     total_pages: int = 0
+
+
+# ── 运维看板 / 评估 / 图谱干预 请求体 ──────────────────────────────────────
+
+
+class OverviewRequest(CamelModel):
+    """运营总览无参数（保留空模型以维持前端既有 POST 调用）"""
+
+
+class TrendRequest(CamelModel):
+    days: int = 14
+
+
+class RouteTracePageRequest(CamelModel):
+    page_no: str | None = None
+    page_size: str | None = None
+    conversation_id: str | None = None
+    mode: str | None = None
+    route_status: str | None = None
+
+
+class EvaluationDatasetPageRequest(CamelModel):
+    page_no: int = 1
+    page_size: int = 20
+
+
+class EvaluationRunRequest(CamelModel):
+    dataset_ids: list[int] | None = None
+
+
+class EvaluationDeleteRequest(CamelModel):
+    dataset_id: int
+
+
+class ExperimentRunRequest(CamelModel):
+    dataset_name: str = "rag-golden"
+    run_name: str | None = None
+
+
+class GraphBlacklistRequest(CamelModel):
+    """图谱黑名单请求"""
+
+    source_node: str
+    target_node: str
+    action: str = "block"
