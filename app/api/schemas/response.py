@@ -1,19 +1,21 @@
+"""统一响应格式 + camelCase 基类。
+
+ApiResponse 负责构造响应字典，ApiEnvelope 负责声明结构（OpenAPI + 校验）；
+两者并存的理由见 docs/engineering-notes.md「app/api/schemas/response.py」。
 """
-统一响应格式 + camelCase 基类
 
-从 router.py 抽出以解决 admin_auth ↔ router 循环导入问题。
-"""
+from typing import Any, Generic, TypeVar
 
-from typing import Any
+from app.contracts.base import CamelModel
 
-from pydantic import BaseModel
-from pydantic.alias_generators import to_camel
+__all__ = ["ApiEnvelope", "ApiResponse", "CamelModel", "DataT"]
 
 
-class CamelModel(BaseModel):
-    """所有响应 DTO 的基类，自动序列化字段名为 camelCase"""
+DataT = TypeVar("DataT")
 
-    model_config = {"alias_generator": to_camel, "populate_by_name": True, "from_attributes": True}
+
+# CamelModel 的唯一实现在 app/contracts/base.py：service 也要用它构造 DTO，
+# 放在 api 层会让 service 反向依赖 api。这里保留 re-export，兼容既有 import。
 
 
 class ApiResponse:
@@ -26,3 +28,13 @@ class ApiResponse:
     @staticmethod
     def fail(message: str = "error", code: int = -100) -> dict:
         return {"code": code, "data": None, "message": message}
+
+
+class ApiEnvelope(CamelModel, Generic[DataT]):
+    """ApiResponse 的 pydantic 形式，用于 response_model=。
+
+    三个字段名都是单词，to_camel 不会改动，因此信封层 JSON 键与字段名一致。"""
+
+    code: int = 0
+    data: DataT | None = None
+    message: str | None = None
