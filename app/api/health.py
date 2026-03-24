@@ -1,13 +1,7 @@
-"""
-系统健康检查 API
+"""系统健康检查 API。
 
-端点：
-- GET /health/readiness   — K8s readiness probe（全量探测，无缓存）
-- GET /health/liveness    — K8s liveness probe（仅进程存活性）
-- GET /health/startup     — K8s startup probe（仅初始化状态）
-- GET /health             — 缓存化健康总览（15s TTL）
-- GET /health/dependencies — 详细依赖状态（供 Admin Dashboard 使用）
-"""
+/health/readiness、/health/liveness、/health/startup 供 K8s 探针使用，/health 是 15s TTL
+的缓存化总览，/health/dependencies 供 Admin Dashboard 看明细。"""
 
 from __future__ import annotations
 
@@ -16,6 +10,12 @@ from typing import Any
 from fastapi import APIRouter, Response
 from fastapi.responses import JSONResponse
 
+from app.api.schemas.health import (
+    DependenciesResponse,
+    HealthResponse,
+    LivenessResponse,
+    StartupResponse,
+)
 from app.infra.health import (
     check_all,
     invalidate_cache,
@@ -25,7 +25,7 @@ from app.infra.health import (
 router = APIRouter(tags=["health"])
 
 
-@router.get("/health")
+@router.get("/health", response_model=HealthResponse)
 async def health_cached() -> JSONResponse:
     """缓存化健康总览（15s TTL），供常规轮询使用。"""
     payload = await check_all()
@@ -33,7 +33,7 @@ async def health_cached() -> JSONResponse:
     return JSONResponse(payload, status_code=status_code)
 
 
-@router.get("/health/readiness")
+@router.get("/health/readiness", response_model=HealthResponse)
 async def health_readiness() -> JSONResponse:
     """K8s readiness probe — 全量探测所有下游依赖（不缓存）。"""
     invalidate_cache()
@@ -42,13 +42,13 @@ async def health_readiness() -> JSONResponse:
     return JSONResponse(payload, status_code=status_code)
 
 
-@router.get("/health/liveness")
+@router.get("/health/liveness", response_model=LivenessResponse)
 async def health_liveness() -> JSONResponse:
     """K8s liveness probe — 仅判断进程存活性。"""
     return JSONResponse({"status": "ok"})
 
 
-@router.get("/health/startup")
+@router.get("/health/startup", response_model=StartupResponse)
 async def health_startup() -> Response:
     """K8s startup probe — 返回 200 仅当所有服务初始化完成。"""
     if is_startup_complete():
@@ -61,7 +61,7 @@ async def health_startup() -> Response:
     )
 
 
-@router.get("/health/dependencies")
+@router.get("/health/dependencies", response_model=DependenciesResponse)
 async def health_dependencies() -> JSONResponse:
     """详细依赖状态（带熔断器），供 Admin Dashboard 使用。"""
     invalidate_cache()
