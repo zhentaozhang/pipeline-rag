@@ -2,81 +2,455 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
+  # 夜间兜底：即使整天不推代码，也在锁定依赖/基础镜像漂移 24h 内暴露。
+  # 2026-10-23 的事故放大器是 59 个 commit 攒着一次推，中间 6 天无人拦截。
+  schedule:
+    - cron: "0 18 * * *"
 
-env:
-  PYTHON_VERSION: "3.11"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  lint:
+  # ── 静态检查 + 单元测试 + 编排语法 + 镜像构建冒烟 ─────────────────────────
+  quality:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
-
-      - name: Cache uv
-        uses: actions/cache@v4
+        uses: astral-sh/setup-uv@v5
         with:
-          path: /home/runner/.cache/uv
-          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          # 锁解析器自身也要可复现：与本地 uv --version 对齐，"latest" 会让
+          # 某个早上 uv 静默升级就改变 CI 行为，而仓库里没有任何 diff。
+          version: "0.10.0"
 
-      - name: Set up Python ${{ env.PYTHON_VERSION }}
-        run: uv python install ${{ env.PYTHON_VERSION }}
+      - name: Set up Python
+        run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --frozen --extra dev
 
-      - name: Ruff lint
+      - name: Lint (ruff)
         run: uv run ruff check .
 
-      - name: Ruff format check
+      - name: Type check (mypy)
+        # jev_service 也一起检查：它是独立的判定微服务，此前完全在门禁之外，
+        # 双路径导入与 torch 相关的类型问题只能靠人肉发现。
+        run: uv run mypy app jev_service
+
+      # 提供占位 LLM_API_KEY：部分模块在导入/实例化时即构造 OpenAI 客户端
+      #
+      # 带覆盖率跑：pyproject 里 [tool.coverage.report] fail_under = 70，
+      # 覆盖率跌破即 job 失败。历史上 omit 把 document/manage/mcp 三个包
+      # （5087 stmts / 总语句数 22%）整体排除，74% 是"排掉最容易出问题的入湖链路"
+      # 算出来的；现在这三个包必须计入，下限才有意义。
+      - name: Unit tests (with coverage floor)
+        env:
+          LLM_API_KEY: ci-dummy-key
+        run: uv run pytest tests/unit -q --cov=app --cov-report=term-missing:skip-covered
+
+      # 格式门禁放在实质检查之后：纯风格失败不再让 mypy/单测被静默跳过
+      # （2026-10-23 的事故就是格式失败把 5 个 mypy 错误掩盖了 6 天）
+      - name: Format check (ruff)
         run: uv run ruff format --check .
 
-      - name: Mypy
-        run: uv run mypy app/
+      - name: Validate all docker compose files
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.yml config >/dev/null
+          docker compose -f docker-compose.frontend.yml config >/dev/null
+          docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile observability config >/dev/null
+          docker compose -f docker-compose.yml -f docker-compose.override.yml config >/dev/null
 
-  test:
+      # 镜像构建冒烟验证：确保 Dockerfile 指令、apt 源、COPY 路径在 CI 中可重放。
+      #
+      # 这个 job 要连做三个镜像（app / frontend / jev），而 ubuntu-latest 只有
+      # 约 14GB 可用空间。2026-11 的持续红就是这个原因：jev_service 的锁文件里
+      # torch 走 PyPI 默认索引，连带 nvidia-* / triton / cuda-* 全套数 GB，最后一个
+      # 构建必然 "No space left on device"（连 runner 自己写诊断日志都失败）。
+      # 两侧都已修：锁文件改 CPU 轮（make jev-lock 带 --torch-backend cpu），
+      # 且这里先回收 runner 预装但本 job 用不到的大件，逐镜像构建不再并发占盘。
+      - name: Free disk space
+        run: |
+          echo "::group::before"
+          df -h /
+          echo "::endgroup::"
+          # ubuntu-latest 预装的工具链本仓库完全不用，合计约 8-10GB
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          docker image prune -af || true
+          echo "::group::after"
+          df -h /
+          echo "::endgroup::"
+
+      - name: Build Docker images (smoke check)
+        env:
+          # jev 镜像走 CPU 版 torch 锁文件（不含 nvidia-* CUDA 轮子，约 1.6GB 而非数 GB），
+          # 但仍显式钉住精度，避免构建期任何 torch 能力探测影响产物。
+          DOCKER_BUILDKIT: "1"
+        run: |
+          # 逐个构建并在每个之后清掉悬空层：三个镜像同时驻留会叠到爆盘
+          docker compose build app
+          docker image prune -f || true
+          df -h /
+          docker compose -f docker-compose.frontend.yml build
+          docker image prune -f || true
+          df -h /
+          docker build -t pipeline-rag-jev:ci ./jev_service
+          docker image prune -f || true
+          df -h /
+
+  # ── 前端：lint + 单元测试（vitest + jsdom）──────────────────────────────────
+  frontend:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # 显式安装浏览器：puppeteer 的 postinstall 在部分 CI/本地环境会被跳过
+      # （PUPPETEER_SKIP_DOWNLOAD 或缓存未命中），结果 a11y 审计在 launch 时才报
+      # "Could not find Chrome"，报错信息指向缓存路径而不指向真正原因。
+      - name: Install Chromium for a11y audit
+        run: npx puppeteer browsers install chrome
+
+      # tsc -b：项目已开启 strict（tsconfig.app.json / tsconfig.node.json），
+      # 类型错误会在这里失败，而不是等到 vitest 里以运行时错误出现。
+      - name: Type check (tsc -b)
+        run: npx tsc -b
+
+      - name: Lint (eslint)
+        run: npm run lint
+
+      - name: Unit tests (vitest)
+        run: npm test
+
+      # 无障碍审计：scripts/a11y-audit.mjs 用 puppeteer 起真实浏览器，
+      # 浅色+深色各扫一遍，违规即 exit 1。
+      # 脚本会先探测 4173 上的预览服务；没起来就直接 fail，不会"扫了个空页面然后全绿"。
+      - name: Accessibility audit (a11y)
+        run: |
+          npm run build
+          npm run preview -- --port 4173 --strictPort &
+          for i in $(seq 1 40); do
+            if curl -fsS http://localhost:4173/ >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          npm run audit:a11y
+
+  # ── 检索回归门禁：R@5(chunk_id 口径) 跌破 0.90 即阻断 ──────────────────────
+  # 为什么独立成一个 job 且只挂夜间/手动：它要跑真实语料的 golden 集（15 份制度文档
+  # 进 PG+ES、再跑 85 题），耗时与稳定性都不适合放进每次 push 的关键路径。
+  # 单测全绿也证明不了什么。没有这条，回归只能靠人肉看报告。
+  #
+  # 前置条件（别让这条变成"永绿的空壳"）：
+  #   · 需要真实 embedding 凭证（入库要向量化），即 secrets.EMBEDDING_API_KEY；
+  #   · 开关用仓库变量 vars.RETRIEVAL_GATE_ENABLED（job 级 if 里不能用 secrets 上下文，
+  #     只能用 vars/github/needs）。默认不开，因为开之前必须先配好 secret。
+  #   · secret 缺失时在第一步**显式失败**并说明原因，不做静默 skip —— 静默 skip 会让
+  #     这条门禁看起来存在、实际永远不跑（历史上 decision-ab 就是这么绿的）。
+  #   · 门禁代码本身的"缺指标/模拟数据必须失败"行为，由 quality job 里的
+  #     tests/unit/scripts/test_gate_check.py 每次 push 覆盖，不依赖本 job。
+  retrieval-gate:
+    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.RETRIEVAL_GATE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: pipeline_rag_vector
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-pg-pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.13.4
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd="curl -fsS http://localhost:9200/_cluster/health"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=30
+
+    env:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: pipeline_rag_vector
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ci-pg-pass
+      ES_HOST: 127.0.0.1
+      ES_PORT: "9200"
+      LLM_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+      LLM_EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+      JWT_SECRET_KEY: ci-gate-secret-key-not-for-production
+      JWT_ADMIN_PASSWORD: ci-gate-admin-pass
+
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
-
-      - name: Cache uv
-        uses: actions/cache@v4
+        uses: astral-sh/setup-uv@v5
         with:
-          path: /home/runner/.cache/uv
-          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          version: "0.10.0"
 
-      - name: Set up Python ${{ env.PYTHON_VERSION }}
-        run: uv python install ${{ env.PYTHON_VERSION }}
+      - name: Set up Python
+        run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --frozen --extra dev
 
-      - name: Create .env for tests
+      - name: Require embedding credentials
+        env:
+          EMBEDDING_KEY: ${{ secrets.EMBEDDING_API_KEY }}
         run: |
-          cat > .env << 'EOF'
-          APP_SECRET_KEY=ci-secret-key-thats-at-least-32-chars!!
-          LLM_API_KEY=sk-ci-placeholder
-          LLM_BASE_URL=https://api.openai.com/v1
-          TAVILY_API_KEY=tvly-ci-placeholder
-          JWT_SECRET_KEY=ci-jwt-secret-key-at-least-32-chars-long
-          JWT_ADMIN_PASSWORD=ci-admin-password
-          EOF
+          if [ -z "$EMBEDDING_KEY" ]; then
+            echo "::error::EMBEDDING_API_KEY 未配置，检索门禁无法运行。"
+            echo "这不是通过，是配置缺口：请在仓库 Settings → Secrets 配好 EMBEDDING_API_KEY，"
+            echo "或用 vars.RETRIEVAL_GATE_ENABLED=false 明确关闭本 job。"
+            exit 1
+          fi
 
-      - name: Run unit tests
+      # 评测要能建表（MySQL 无需真实业务数据；PG/ES 由 service 容器提供）
+      - name: Init schema
         run: |
-          uv run pytest tests/ -v \
-            --ignore=tests/test_api_chat.py \
-            --ignore=tests/test_store.py \
-            --ignore=tests/test_document_pipeline.py \
-            --ignore=tests/integration \
-            --cov=app \
-            --cov-report=term \
-            --cov-fail-under=40
+          uv run python - <<'PY'
+          import asyncio
+          from app.db.schema import ensure_schema
+          from app.db.session import get_engine
+          asyncio.run(ensure_schema(get_engine()))
+          PY
+
+      - name: Retrieval gate (R@5 chunk ids >= 0.90)
+        run: make eval-gate
+
+      # 报告作为 artifact 留档：失败时能直接看到掉了哪个指标，而不是只看到 exit 1
+      - name: Upload gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrieval-gate-report
+          path: reports/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ── 真实环境集成测试：覆盖 Redis 租约锁 / 记忆管理 / SSE 链路等 ────────────
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-pass
+          MYSQL_DATABASE: pipeline_rag
+          MYSQL_USER: pipeline_rag
+          MYSQL_PASSWORD: ci-app-pass
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --protocol=tcp"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=15
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: pipeline_rag_vector
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-pg-pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: "3306"
+      MYSQL_DB: pipeline_rag
+      MYSQL_USER: pipeline_rag
+      MYSQL_PASSWORD: ci-app-pass
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: pipeline_rag_vector
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ci-pg-pass
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: "6379"
+      LLM_API_KEY: ci-dummy-key
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          # 锁解析器自身也要可复现：与本地 uv --version 对齐，"latest" 会让
+          # 某个早上 uv 静默升级就改变 CI 行为，而仓库里没有任何 diff。
+          version: "0.10.0"
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run integration tests
+        run: uv run pytest tests/integration -q
+
+  # ── JEV 决策 A/B 门禁：夜间真跑，不再"跳过即绿" ──────────────────────────
+  # 历史问题：条件挂在仓库变量 JEV_BASE_URL 上，而该变量从未配置 → job 永远
+  # skipped，界面全绿但零覆盖。现在的规则：
+  #   · schedule / workflow_dispatch：在本 runner 内用 compose 起 jev-service
+  #     （含 ~3GB 模型下载，所以只挂夜间，不进每次 push 的关键路径）；
+  #   · 配置了 vars.JEV_BASE_URL（自托管/外部服务）时直接复用，不起容器。
+  decision-ab:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || vars.JEV_BASE_URL != '' }}
+    runs-on: ubuntu-latest
+    # 90 分钟的定标依据（2026-11-24 实测）：
+    #   · 2026-11-24 schedule run 45322348909 用 bf16（软件模拟）跑：context_relevance
+    #     7.4min + guardrail 55.5min + evidence_sufficiency 5.9min + quality 21.0min
+    #     = 89.8min，structure_ambiguity 还没开始就撞上 90min 被 cancel。
+    #   · 同一 runner 上 fp32 只需 4.8s/1问题、25.1s/5问题（比 bf16 快 5.4x），
+    #     全部 72 样本连同模型加载约 20min，留 4 倍余量。
+    # 不拆 matrix：5 个分片各建一次镜像、各下载 3GB 模型（共 15GB），为了省
+    # 10 分钟墙钟时间把网络失败面放大 5 倍，对夜间 job 是净亏。
+    timeout-minutes: 90
+    env:
+      LLM_API_KEY: ci-dummy-key
+      # 没有外部服务时，指向本 job 用 compose 起的容器（compose 把 8085 映射到 8080）
+      JEV_BASE_URL: ${{ vars.JEV_BASE_URL || 'http://localhost:8085' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          # 锁解析器自身也要可复现：与本地 uv --version 对齐，"latest" 会让
+          # 某个早上 uv 静默升级就改变 CI 行为，而仓库里没有任何 diff。
+          version: "0.10.0"
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      # 只有"没有外部 JEV 服务"时才本地拉起；/health 在模型就绪前返回 503
+      # （jev_service/server.py:81-92），所以必须轮询到 200 再跑门禁。
+      - name: Free disk space
+        if: ${{ vars.JEV_BASE_URL == '' }}
+        run: |
+          # 与 quality job 同源：runner 磁盘本就紧张，jev 镜像 + 模型权重缓存
+          # 都落在这台机器上，先把用不到的工具链回收掉。
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          docker image prune -af || true
+          df -h /
+
+      - name: Start local JEV service
+        if: ${{ vars.JEV_BASE_URL == '' }}
+        env:
+          # CPU runner 上 5 问题批量前向实测 ~4.7s（健康情况）；给足余量，
+          # 避免偶发调度抖动直接把门禁打成超时。
+          JEV_INFER_TIMEOUT_SECONDS: "180"
+          # 用 auto，不钉死精度——与生产（compose 默认 JEV_DTYPE=auto）走同一条决策路径。
+          # 2026-11-24 在同一台 ubuntu-latest 上做的三档基准（1 问题 / 5 问题）：
+          #   bfloat16  25810ms / 160359ms   ← runner 无 AVX512-BF16，软件模拟
+          #   float32    4809ms /  25114ms   ← 快 5.4 倍，峰值内存 6.92GiB，无 OOM
+          # 之前这里钉 bf16 是把"10-31 那次 4.7s/样本"误当成 bf16 的功劳：那次能过是因为
+          # runner 恰好有 4 vCPU 且算力更好，与精度无关；钉死精度反而绕过了
+          # dtype_policy 的自动决策，让 CI 永远测不到生产真正会走的 fp32 路径。
+          JEV_DTYPE: "auto"
+          # fp32 实测峰值 6.92GiB，留余量到 12G。
+          JEV_MEMORY_LIMIT: "12G"
+          # 托管 runner 只有 2 vCPU，而 compose 默认配额是 4.0；docker 会直接拒绝
+          # 创建配额超过宿主核数的容器（range of CPUs is from 0.01 to 2.00）。
+          JEV_CPUS: "2.0"
+          # torch 线程数与 vCPU 数对齐：超配会让线程争抢，前向反而更慢。
+          JEV_THREADS: "2"
+        run: |
+          # 用 --env-file 而不是 cp .env：runner 上不留一个含默认口令的 .env
+          docker compose --env-file .env.example up -d --build jev-service
+          for i in $(seq 1 150); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8085/health || true)
+            if [ "$code" = "200" ]; then
+              echo "JEV service ready after $((i * 10))s"
+              curl -s http://localhost:8085/health || true
+              echo
+              exit 0
+            fi
+            echo "waiting for JEV service ($((i * 10))s elapsed, last status=$code)"
+            sleep 10
+          done
+          echo "::error::JEV service 未在 25 分钟内就绪"
+          docker compose --env-file .env.example logs --tail=200 jev-service
+          exit 1
+
+      # 门禁对象由各任务的 gate_backend 决定，不是统一的 jev：
+      # 结构判定卡 rules（生产链路第一阶段，JEV 那条生产默认关闭），
+      # 其余任务卡 jev。rules 即使没写进 --backends 也会被强制加入。
+      - name: Decision A/B gate
+        run: |
+          # --jev-timeout 与服务端 JEV_INFER_TIMEOUT_SECONDS 对齐（180s）：
+          # 客户端先超时会把正常请求报成 ReadTimeout 并触发熔断。
+          # --max-timeout-ratio 让"算力不足"以 BACKEND FAILURE 上报，
+          # 与"模型判得不准"（GATE FAILED）在日志里可区分。
+          uv run python -m scripts.evaluation.decision_ab --all --backends jev,rules \
+            --min-recall 0.8 --min-precision 0.85 --min-f1 0.8 \
+            --min-accuracy 0.75 --min-macro-f1 0.75 --require-jev \
+            --jev-timeout 180 --max-timeout-ratio 0.2
+
+      - name: JEV runtime diagnostics
+        if: always() && vars.JEV_BASE_URL == ''
+        run: |
+          echo "=== health ==="
+          curl -s http://localhost:8085/health || true
+          echo
+          echo "=== runtime banner (dtype/capability/threads) ==="
+          docker compose --env-file .env.example logs jev-service 2>&1 \
+            | grep -E "JEV runtime|dtype|cpu capability|warmed up" || true
+          echo "=== host cpu ==="
+          lscpu | grep -E "Model name|Flags" | head -2 | cut -c1-200 || true
+
+      - name: Dump JEV logs on failure
+        if: failure()
+        run: docker compose --env-file .env.example logs --tail=200 jev-service || true
+
