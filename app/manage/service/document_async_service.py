@@ -1,12 +1,4 @@
-"""
-文档异步处理流水线服务
-文档异步处理服务
-
-职责:
-- 提交文档处理流水线（parse→chunk→vectorize→index）
-- 查询任务状态与进度
-- 任务重试与错误处理
-"""
+"""文档异步处理流水线服务：提交 parse→chunk→vectorize→index，查询任务状态，处理重试与失败。"""
 
 from __future__ import annotations
 
@@ -122,4 +114,5 @@ async def list_by_doc(db: AsyncSession, doc_id: str) -> list:
     from app.db.models.document import DocumentTask as DocTask
 
     stmt = select(DocTask).where(DocTask.doc_id == doc_id).order_by(DocTask.id.desc())
-    return (await db.execute(stmt)).scalars().all()
+    rows = (await db.execute(stmt)).scalars().all()
+    return list(rows)
