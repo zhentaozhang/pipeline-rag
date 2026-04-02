@@ -1,3 +1,5 @@
+"""结构抽取的公共数据与工具：逻辑行构建、缩进与频次统计。"""
+
 import re
 from collections import defaultdict
 from typing import NamedTuple
@@ -89,7 +91,7 @@ def count_indent_level(text: str) -> int:
 
 
 def build_line_frequency(logical_lines: list[DocumentStructureLogicalLine]) -> dict[str, int]:
-    freq = defaultdict(int)
+    freq: dict[str, int] = defaultdict(int)
     for ll in logical_lines:
         if ll.normalized_text:
             freq[ll.normalized_text] += 1
