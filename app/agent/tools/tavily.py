@@ -1,24 +1,19 @@
-"""
-Tavily 联网搜索工具（供 LangGraph Agent 使用）
+"""Tavily 联网搜索工具（供 LangGraph Agent 使用）。
 
-特性：
-- API Key Bearer 认证头（非 JSON body）
-- 时间锚定：关键字检测 + temporal hint 追加
-- topic 校验：仅允许 general/news/finance，自动回退
-- search_depth / include_raw_content 透传
-- 指数退避重试（最多 2 次，200ms → 1200ms + 随机抖动）
-- 异常兜底（不让工具失败影响 Agent 主流程）
+API Key 走 Bearer 头；时间锚定、topic 校验、指数退避重试、异常兜底见
+docs/engineering-notes.md「app/agent/tools/tavily.py」。
 """
 
 import asyncio
 import random
 import threading
-from datetime import date
+import time
 from typing import Any
 
 import httpx
 import structlog
 
+from app.common.timeutil import today_local
 from app.config import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -36,7 +31,9 @@ def _get_tavily_client() -> httpx.AsyncClient:
             if _tavily_client is None:
                 s = settings.tavily
                 _tavily_client = httpx.AsyncClient(
-                    timeout=(s.connect_timeout_ms / 1000, s.read_timeout_ms / 1000)
+                    timeout=httpx.Timeout(
+                        s.read_timeout_ms / 1000, connect=s.connect_timeout_ms / 1000
+                    )
                 )
     return _tavily_client
 
@@ -203,7 +200,7 @@ def build_effective_search_query(query: str, current_date: str) -> str:
 
 def _enrich_query_with_date(query: str) -> str:
     """时间锚定：追加当前日期让模型感知时间上下文"""
-    today = date.today()
+    today = today_local()
     date_text = f"{today.year}年{today.month}月{today.day}日"
     enriched = build_effective_search_query(query, date_text)
     if len(enriched) > 500:
@@ -236,8 +233,7 @@ async def tavily_search(
     include_answer: bool | None = None,
     task_info: Any | None = None,
 ) -> dict:
-    """
-    调用 Tavily Search API。
+    """调用 Tavily Search API。
 
     Args:
         query: 搜索查询（自动追加时间锚定）
@@ -248,6 +244,7 @@ async def tavily_search(
 
     Returns:
         {"answer": str, "results": [{"title", "url", "content"}], "error": str | None}
+
     """
     if not query or not query.strip():
         raise ValueError("query 不能为空")
@@ -266,7 +263,7 @@ async def tavily_search(
     )
     resolved_include_answer = include_answer if include_answer is not None else s.include_answer
 
-    start_ms = int(asyncio.get_event_loop().time() * 1000)
+    start_ms = int(time.monotonic() * 1000)
 
     max_retries = TAVILY_SETTINGS.max_retries
     for attempt in range(max_retries + 1):
@@ -293,7 +290,7 @@ async def tavily_search(
             if task_info:
                 task_info.tool_call_count += 1
 
-            duration_ms = int(asyncio.get_event_loop().time() * 1000) - start_ms
+            duration_ms = int(time.monotonic() * 1000) - start_ms
             logger.info(
                 "tavily search success",
                 query=enriched_query[:50],
@@ -301,7 +298,7 @@ async def tavily_search(
                 result_count=len(data.get("results", [])),
                 duration_ms=duration_ms,
             )
-            return data
+            return {k: v for k, v in data.items()}
 
         except (httpx.TimeoutException, httpx.HTTPStatusError) as e:
             if attempt >= max_retries:
