@@ -6,6 +6,8 @@
     "module": "esnext",
     "types": ["node"],
     "skipLibCheck": true,
+    // 同 tsconfig.app.json：显式打开 strict，避免依赖 TS 版本默认值。
+    "strict": true,
 
     /* Bundler mode */
     "moduleResolution": "bundler",

@@ -6,6 +6,9 @@
     "module": "esnext",
     "types": ["vite/client"],
     "skipLibCheck": true,
+    // TypeScript 6 默认 strict=true。此处显式声明而非依赖版本默认值：
+    // 代码已全部收敛到 strict 通过，注释与实现一致，避免以后换 TS 版本时行为漂移。
+    "strict": true,
 
     /* Bundler mode */
     "moduleResolution": "bundler",
