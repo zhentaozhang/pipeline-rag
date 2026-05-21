@@ -1,16 +1,7 @@
-"""
-MinerU 文档解析增强通道（P2-4）
+"""MinerU 文档解析增强通道（扫描件 / 复杂表格 / 多栏版式 → Markdown）。
 
-背景：unstructured + MarkItDown 对扫描件/复杂表格/多栏版式弱；
-MinerU（opendatalab，74k★）是 2026 文档解析标杆：版面分析/OCR/表格/公式 → Markdown。
-
-接入方式（配置选择，全部容错——失败自动降级到现有 unstructured 路径）：
-- Agent 轻量 API：/api/v1/agent/parse/file（免 token，≤10MB/20页）
-- 精准解析 API：/api/v4/extract/task（需 token，≤200MB/200页）
-
-用法：
-    parser = MineruParser()
-    markdown, meta = await parser.parse_pdf(file_path)
+配置选择启用，失败自动降级到 unstructured 路径；接入方式见
+docs/engineering-notes.md「app/document/mineru_parser.py」。
 """
 
 from __future__ import annotations
@@ -65,7 +56,9 @@ class MineruParser:
                 )
             resp.raise_for_status()
             data = resp.json()
-        task_id = (data.get("data") or {}).get("taskId") if isinstance(data.get("data"), dict) else None
+        task_id = (
+            (data.get("data") or {}).get("taskId") if isinstance(data.get("data"), dict) else None
+        )
         if not task_id:
             raise RuntimeError(f"MinerU agent parse failed: {data}")
         markdown, meta = await self._poll_result(task_id, result_endpoint="agent")
@@ -85,7 +78,9 @@ class MineruParser:
                 )
             resp.raise_for_status()
             data = resp.json()
-        task_id = (data.get("data") or {}).get("taskId") if isinstance(data.get("data"), dict) else None
+        task_id = (
+            (data.get("data") or {}).get("taskId") if isinstance(data.get("data"), dict) else None
+        )
         if not task_id:
             raise RuntimeError(f"MinerU extract parse failed: {data}")
         markdown, meta = await self._poll_result(task_id, result_endpoint="extract")
