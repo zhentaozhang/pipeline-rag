@@ -7,17 +7,22 @@ Fallback: regex-based detection (when Presidio/spaCy model unavailable).
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from app.safety.input import (
-    PiiDetector as RegexPiiDetector,
-)
-from app.safety.input import (
+from app.safety.pii import (
+    API_KEY,
+    CN_ID_CARD,
+    CN_PHONE,
+    EMAIL,
     PiiEntity,
     PiiResult,
+)
+from app.safety.pii import (
+    PiiDetector as RegexPiiDetector,
 )
 
 if TYPE_CHECKING:
@@ -55,11 +60,10 @@ except ImportError:
 
 # ── Custom Chinese entity recognizers ───────────────────────────────────────────
 
-_CN_PHONE_REGEX = re.compile(r"1[3-9]\d{9}")
-_CN_ID_CARD_REGEX = re.compile(
-    r"[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
-)
-_API_KEY_REGEX = re.compile(r"(?:sk-|pk-|api[_-]?key)[a-zA-Z0-9_-]{16,}", re.IGNORECASE)
+# 与 app/safety/pii.py 共用同一份正则，避免规则两处漂移
+_CN_PHONE_REGEX = CN_PHONE
+_CN_ID_CARD_REGEX = CN_ID_CARD
+_API_KEY_REGEX = API_KEY
 
 
 def _build_custom_recognizers() -> list[Any]:
@@ -208,15 +212,7 @@ def _to_internal_type(entity_type: str) -> str:
 
 
 class PresidioPiiDetector(RegexPiiDetector):
-    """
-    PII detector using Presidio as primary engine, with regex fallback.
-
-    Benefits over pure regex:
-    - Context-aware detection via spaCy NER (PERSON, LOCATION, etc.)
-    - Structured recognizer registry with confidence scoring
-    - Built-in anonymizer with multiple operators
-    - Extensible custom recognizer framework
-    """
+    """以 Presidio 为主引擎、正则为兜底的 PII 检测器（经 spaCy NER 做上下文感知）。"""
 
     def __init__(self, settings: Any = None) -> None:
         super().__init__(settings=settings)
@@ -241,7 +237,10 @@ class PresidioPiiDetector(RegexPiiDetector):
         if self._analyzer is None:
             raise RuntimeError("Presidio analyzer not initialized")
         try:
-            raw_results = self._analyzer.analyze(text=text, language="en")
+            # analyzer.analyze() 是纯同步 CPU 调用（spaCy + 多个 recognizer），耗时在
+            # 毫秒到数十毫秒区间且每个请求都走一遍。直接在协程里跑会阻塞 event loop，
+            # 4 worker × 每请求一次 = 并发下所有人一起卡。扔进线程池。
+            raw_results = await asyncio.to_thread(self._analyzer.analyze, text=text, language="en")
         except Exception as exc:
             logger.error("presidio_analyze_failed", error=str(exc), exc_info=True)
             return await super().analyze(text)
@@ -295,7 +294,7 @@ class PresidioPiiDetector(RegexPiiDetector):
                 )
             )
 
-        entities.sort(key=lambda e: e.start)
+        entities.sort(key=lambda e: (e.start, -(e.end - e.start)))
         entities = self._deduplicate(entities)
 
         if entities:
@@ -355,7 +354,7 @@ class PresidioPiiDetector(RegexPiiDetector):
             text=text,
             analyzer_results=presidio_results,
         )
-        return anonymized.text
+        return str(anonymized.text)
 
     @staticmethod
     def _deduplicate(entities: list[PiiEntity]) -> list[PiiEntity]:
@@ -364,7 +363,7 @@ class PresidioPiiDetector(RegexPiiDetector):
         result: list[PiiEntity] = [entities[0]]
         for e in entities[1:]:
             last = result[-1]
-            if e.start >= last.end or e.end > last.end:
+            if e.start >= last.end:
                 result.append(e)
         return result
 
@@ -397,8 +396,23 @@ def check_output_pii(text: str) -> str | None:
         return "ID_CARD_CN"
     if _API_KEY_REGEX.search(text):
         return "API_KEY"
-    if re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", text):
+    if EMAIL.search(text):
         return "EMAIL"
-    if re.search(r"\d{16,19}", text):
-        return "BANK_CARD"
+    for m in re.finditer(r"\b\d{16,19}\b", text):
+        digits = m.group(0)
+        total = 0
+        for idx, char in enumerate(reversed(digits)):
+            d = int(char)
+            if idx % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        if total % 10 == 0:
+            return "BANK_CARD"
     return None
+
+
+async def check_output_pii_async(text: str) -> str | None:
+    """异步检测输出文本是否包含 PII，将 CPU 密集的 spaCy 分析调度至工作线程池，释放主事件循环。"""
+    return await asyncio.to_thread(check_output_pii, text)
