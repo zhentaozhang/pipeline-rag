@@ -29,9 +29,7 @@ def parse_text_content(content: str | None) -> str:
         return content.strip()
 
 
-async def resolve_conversation_id(
-    db: AsyncSession, chat_id: str, open_id: str
-) -> tuple[str, bool]:
+async def resolve_conversation_id(db: AsyncSession, chat_id: str, open_id: str) -> tuple[str, bool]:
     """(chat_id, open_id) ↔ conversation_id 映射；不存在则新建。返回 (conversation_id, created)"""
     from app.db.models.conversation import FeishuBinding
     from app.infra.id_generator import next_id
@@ -104,17 +102,18 @@ async def _answer_question(chat_id: str, open_id: str, question: str) -> None:
     """会话映射 + 复用 BusinessChatService.stream + 卡片流式回复"""
     from app.chat.channels.feishu_client import send_card, update_card
     from app.chat.service import BusinessChatService
-    from app.db.session import _session_factory
+    from app.db.session import get_session_factory
 
-    assert _session_factory is not None
-    async with _session_factory() as db:
+    session_factory = get_session_factory()
+    assert session_factory is not None
+    async with session_factory() as db:
         conversation_id, _ = await resolve_conversation_id(db, chat_id, open_id)
 
         # 发送"思考中"初始卡片
         message_id = send_card(chat_id, "🤔 正在思考...")
 
         service = BusinessChatService(db)
-        req = _build_request(conversation_id, question)
+        req = _build_request(conversation_id, question, open_id)
         chunks: list[str] = []
         last_content = ""
         last_send_at = 0.0
@@ -159,7 +158,7 @@ async def _answer_question(chat_id: str, open_id: str, question: str) -> None:
                 update_card(message_id, f"⚠️ 服务异常：{e}")
 
 
-def _build_request(conversation_id: str, question: str) -> Any:
+def _build_request(conversation_id: str, question: str, open_id: str) -> Any:
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -168,6 +167,7 @@ def _build_request(conversation_id: str, question: str) -> Any:
         chat_mode="auto",
         doc_ids=[],
         selected_document_id=None,
+        user_key=open_id or None,  # 渠道身份 → 用户级事实记忆维度
     )
 
 
@@ -183,7 +183,7 @@ def _parse_sse(raw: str) -> dict[str, Any] | None:
     line = raw.strip()
     if not line.startswith("data:"):
         return None
-    payload = line[len("data:"):].strip()
+    payload = line[len("data:") :].strip()
     try:
         parsed = json.loads(payload)
         return parsed if isinstance(parsed, dict) else None
