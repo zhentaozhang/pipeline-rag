@@ -16,11 +16,69 @@ import pytest
 # ── 服务可达性探测：不可达 → skip（避免 CI/无环境时误报）──────────────
 
 
-def _probe(host: str, port: int, timeout: float = 1.0) -> bool:
+def _probe_tcp(host: str, port: int, timeout: float = 1.0) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
+        return False
+
+
+def _probe_mysql(settings, timeout: float = 1.0) -> bool:
+    if not _probe_tcp(settings.mysql.host, settings.mysql.port, timeout):
+        return False
+    try:
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(
+            settings.mysql.sync_url, connect_args={"connect_timeout": max(1, int(timeout))}
+        )
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        engine.dispose()
+        return True
+    except Exception:
+        return False
+
+
+def _probe_postgres(settings, timeout: float = 1.0) -> bool:
+    if not _probe_tcp(settings.postgres.host, settings.postgres.port, timeout):
+        return False
+    import asyncio
+
+    import asyncpg
+
+    async def _check():
+        conn = await asyncio.wait_for(
+            asyncpg.connect(
+                host=settings.postgres.host,
+                port=settings.postgres.port,
+                user=settings.postgres.user,
+                password=settings.postgres.password,
+                database=settings.postgres.db,
+            ),
+            timeout=timeout,
+        )
+        await conn.close()
+        return True
+
+    try:
+        return asyncio.run(_check())
+    except Exception:
+        return False
+
+
+def _probe_redis(settings, timeout: float = 1.0) -> bool:
+    if not _probe_tcp(settings.redis.host, settings.redis.port, timeout):
+        return False
+    try:
+        import redis
+
+        client = redis.Redis.from_url(settings.redis.url, socket_timeout=timeout)
+        client.ping()
+        client.close()
+        return True
+    except Exception:
         return False
 
 
@@ -30,16 +88,15 @@ def integration_env():
     from app.config import get_settings
 
     settings = get_settings()
-    required = [
-        ("mysql", settings.mysql.host, settings.mysql.port),
-        ("postgres", settings.postgres.host, settings.postgres.port),
-        ("redis", settings.redis.host, settings.redis.port),
+    checks = [
+        ("mysql", _probe_mysql(settings)),
+        ("postgres", _probe_postgres(settings)),
+        ("redis", _probe_redis(settings)),
     ]
-    unreachable = [name for name, h, p in required if not _probe(h, p)]
+    unreachable = [name for name, ok in checks if not ok]
     if unreachable:
         pytest.skip(
-            f"集成测试需要基础设施可达（缺失: {', '.join(unreachable)}）。"
-            "请先 docker compose up -d"
+            f"集成测试需要基础设施可达且凭据匹配（不可达/未就绪: {', '.join(unreachable)}）。请先 docker compose up -d"
         )
     return settings
 
@@ -50,8 +107,8 @@ async def redis_client():
     from app.config import get_settings
 
     s = get_settings()
-    if not _probe(s.redis.host, s.redis.port):
-        pytest.skip(f"Redis 不可达: {s.redis.host}:{s.redis.port}")
+    if not _probe_redis(s):
+        pytest.skip(f"Redis 不可达或凭据不匹配: {s.redis.host}:{s.redis.port}")
 
     import redis.asyncio as aioredis
 
