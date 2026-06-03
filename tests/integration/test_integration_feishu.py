@@ -2,9 +2,9 @@
 
 import pytest
 
-from app.chat.schema import ExecutionPlan
 from app.common.enums import ExecutionMode
 from app.common.sse import SSEEventType, sse_event
+from app.contracts import ExecutionPlan
 
 
 def _install_mocks(monkeypatch):
@@ -21,7 +21,6 @@ def _install_mocks(monkeypatch):
         )
 
     monkeypatch.setattr("app.orchestrator.orchestrator.prepare", fake_prepare)
-
 
     class FakeRegistry:
         def __init__(self, db, task):
