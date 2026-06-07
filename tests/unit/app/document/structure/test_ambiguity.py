@@ -7,6 +7,7 @@ from app.document.structure.models import (
     DocumentStructureSignal,
     DocumentStructureSignalKind,
 )
+from tests.fakes import FakeLLMClient
 
 
 def amb_sig(line_no, confidence=0.6, title="疑似标题", kind=None, node_code=""):
@@ -42,43 +43,11 @@ def make_properties(**overrides):
     return types.SimpleNamespace(**defaults)
 
 
-class FakeCompletions:
-    def __init__(self, content):
-        self.content = content
-
-    async def create(self, **kwargs):
-        resp = types.SimpleNamespace()
-        resp.choices = [types.SimpleNamespace(message=types.SimpleNamespace(content=self.content))]
-        return resp
-
-
-class FakeClient:
-    def __init__(self, content=None, error=None, base_url=None):
-        self.content = content
-        self.error = error
-        self.base_url = base_url or "https://api.openai.com"
-        self.calls = []
-
-    @property
-    def chat(self):
-        return self
-
-    @property
-    def completions(self):
-        return self
-
-    async def create(self, **kwargs):
-        self.calls.append(kwargs)
-        if self.error:
-            raise self.error
-        return await FakeCompletions(self.content).create(**kwargs)
-
-
 @pytest.fixture
 def resolver(monkeypatch):
     monkeypatch.setattr(
         "app.document.structure.ambiguity.get_chat_client",
-        lambda: FakeClient(content="[]"),
+        lambda: FakeLLMClient(content="[]"),
     )
     monkeypatch.setattr(
         "app.document.structure.ambiguity.get_settings",
@@ -107,7 +76,9 @@ class TestResolve:
 
     @pytest.mark.asyncio
     async def test_confidence_filtered(self, resolver):
-        resolver.properties = make_properties(ambiguity_confidence_floor=0.5, ambiguity_confidence_ceil=0.7)
+        resolver.properties = make_properties(
+            ambiguity_confidence_floor=0.5, ambiguity_confidence_ceil=0.7
+        )
         low = amb_sig(1, confidence=0.3)
         mid = amb_sig(2, confidence=0.6)
         high = amb_sig(3, confidence=0.9)
@@ -196,7 +167,9 @@ class TestBuildCandidateBlocks:
     def test_blocks_joined(self, resolver):
         resolver.properties = make_properties(context_window_lines=0)
         all_lines = ["a", "b"]
-        out = resolver._build_candidate_blocks([amb_sig(1, title="一"), amb_sig(2, title="二")], all_lines)
+        out = resolver._build_candidate_blocks(
+            [amb_sig(1, title="一"), amb_sig(2, title="二")], all_lines
+        )
         assert "候选行 1" in out
         assert "候选行 2" in out
 
