@@ -1,4 +1,3 @@
-
 from app.safety import (
     ApprovalPolicy,
     InjectionDetector,
@@ -8,7 +7,7 @@ from app.safety import (
     PiiDetector,
     PiiResult,
     SafetyInputFilter,
-    SafetyResponse,
+    SafetyMessages,
     ToolRegistry,
     set_safety_mode,
 )
@@ -104,7 +103,7 @@ class TestSafetyPackageExports:
             ApprovalPolicy,
             OutputFilter,
             OutputFilterResult,
-            SafetyResponse,
+            SafetyMessages,
             set_safety_mode,
         ):
             assert callable(name) or isinstance(name, type)
