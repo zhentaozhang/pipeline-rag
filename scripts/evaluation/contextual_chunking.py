@@ -13,6 +13,7 @@
     # 4. 回滚
     uv run python -m scripts.evaluation.contextual_chunking --restore
 """
+
 from __future__ import annotations
 
 import argparse
@@ -23,11 +24,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import structlog  # noqa: E402
+import structlog
 
-from app.config import get_settings  # noqa: E402
-from app.db.session import init_db  # noqa: E402
-from app.infra.pg import execute, fetch  # noqa: E402
+from app.config import get_settings
+from app.db.session import init_db
+from app.infra.pg import execute, fetch
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
@@ -149,17 +150,19 @@ async def apply(chunks: list[dict], descriptions: list[str]) -> None:
 
     provider = get_embedding_provider()
     enriched = []
-    for c, desc in zip(chunks, descriptions):
+    for c, desc in zip(chunks, descriptions, strict=True):
         text = f"{desc}\n\n{c['chunk_text']}" if desc else c["chunk_text"]
         enriched.append(text)
     vectors = await provider.embed_batch(enriched)
-    for c, vec in zip(chunks, vectors):
+    for c, vec in zip(chunks, vectors, strict=True):
         await execute(
             f"UPDATE {TABLE} SET embedding = $1::vector WHERE id = $2",
             f"[{','.join(str(f) for f in vec)}]",
             c["id"],
         )
-    print(f"已应用 Contextual Chunking：{len(chunks)} 条（{sum(1 for d in descriptions if d)} 条带描述）")
+    print(
+        f"已应用 Contextual Chunking：{len(chunks)} 条（{sum(1 for d in descriptions if d)} 条带描述）"
+    )
 
 
 async def main() -> None:
