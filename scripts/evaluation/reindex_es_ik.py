@@ -6,6 +6,7 @@
 用法：
     uv run python -m scripts.evaluation.reindex_es_ik
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -14,11 +15,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import structlog  # noqa: E402
+import structlog
 
-from app.db.session import init_db  # noqa: E402
-from app.infra.es import CHUNK_INDEX, NAVIGATION_INDEX, get_es, init_es  # noqa: E402
-from app.infra.pg import fetch  # noqa: E402
+from app.db.session import init_db
+from app.infra.es import CHUNK_INDEX, NAVIGATION_INDEX, get_es, init_es
+from app.infra.pg import fetch
 
 logger = structlog.get_logger(__name__)
 
@@ -27,6 +28,7 @@ async def reindex_chunks() -> None:
     # 1. 先建立 client 删旧索引（standard 分词）——init_es 对已存在索引不会重建 analyzer
     from elastic_transport._node._http_httpx import HttpxAsyncHttpNode
     from elasticsearch import AsyncElasticsearch
+
     from app.config import get_settings
 
     _s = get_settings()
