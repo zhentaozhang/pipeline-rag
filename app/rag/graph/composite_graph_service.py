@@ -1,7 +1,9 @@
-"""
-复合图查询引擎 (CompositeGraphService)
-对每个方法调用，先检查 Neo4j 是否可用，可用则使用 Neo4j，
-否则降级到 MySQL。
+"""复合图查询引擎 (CompositeGraphService)。
+
+对每个方法调用，先检查 Neo4j 是否可用，可用则使用 Neo4j，否则降级到 MySQL。
+
+这里只做"选谁 + 转发"，两个适配器的能力边界由 :class:`GraphQueryPort` 定义：
+新增查询方法先加到端口上，两个实现都必须补，转发方法才有唯一的类型落点。
 """
 
 import structlog
@@ -13,16 +15,17 @@ from app.rag.graph.models import (
 )
 from app.rag.graph.mysql_graph_service import MysqlGraphService
 from app.rag.graph.neo4j_graph_service import Neo4jGraphService
+from app.rag.graph.port import GraphQueryPort
 
 logger = structlog.get_logger(__name__)
 
 
 class CompositeGraphService:
-    def __init__(self):
-        self.neo4j_service = Neo4jGraphService()
-        self.mysql_service = MysqlGraphService()
+    def __init__(self) -> None:
+        self.neo4j_service: GraphQueryPort = Neo4jGraphService()
+        self.mysql_service: GraphQueryPort = MysqlGraphService()
 
-    async def _delegate(self, doc_id: str):
+    async def _delegate(self, doc_id: str) -> GraphQueryPort:
         """检查 Neo4j 是否可用，可用则返回图服务，否则降级到 MySQL。"""
         try:
             if await self.neo4j_service.is_graph_available(doc_id):

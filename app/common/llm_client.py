@@ -1,5 +1,8 @@
+"""LLM / Embedding / 评测客户端与限流、熔断的统一出口。"""
+
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -26,9 +29,20 @@ _llm_breaker = CircuitBreakerRegistry.get_or_register(
 )
 
 
+_llm_semaphore: asyncio.Semaphore | None = None
+
+
+def get_llm_semaphore() -> asyncio.Semaphore:
+    global _llm_semaphore
+    if _llm_semaphore is None:
+        max_concurrent = max(1, getattr(settings.llm, "max_concurrent_calls", 20))
+        _llm_semaphore = asyncio.Semaphore(max_concurrent)
+    return _llm_semaphore
+
+
 @asynccontextmanager
 async def llm_breaker() -> AsyncIterator[None]:
-    async with _llm_breaker:
+    async with get_llm_semaphore(), _llm_breaker:
         yield
 
 
@@ -107,7 +121,9 @@ def get_langchain_chat_model() -> Any:
     if is_dashscope_provider(provider):
         model_kwargs["parallel_tool_calls"] = False
         model_kwargs["stream_usage"] = False
-        logger.info("DashScope 兼容模式已启用: parallel_tool_calls=False, stream_usage=False")
+        logger.info(
+            "dashscope compatibility mode enabled: parallel_tool_calls=False, stream_usage=False"
+        )
     else:
         model_kwargs["parallel_tool_calls"] = True
 
