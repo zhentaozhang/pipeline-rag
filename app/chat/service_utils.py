@@ -1,9 +1,11 @@
+"""对话流程内部的小工具：token 估算、问题归一化、超时包装。"""
+
 from __future__ import annotations
 
 import asyncio
 import uuid as uuid_mod
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import date
 from typing import TYPE_CHECKING
 
 import structlog
@@ -12,6 +14,7 @@ if TYPE_CHECKING:
     from app.common.enums import ChatQueryMode
 
 from app.common.exceptions import BaseCode, PipelineRAGBaseException
+from app.common.tokens import estimate_cjk_tokens
 
 logger = structlog.get_logger(__name__)
 
@@ -28,13 +31,15 @@ _CHINESE_WEEKDAY = {
 
 
 def _estimate_tokens(text: str) -> int:
-    cjk = sum(1 for c in text if '\u4e00' <= c <= '\u9fff' or '\u3000' <= c <= '\u303f' or '\uff00' <= c <= '\uffef')
-    ascii = sum(1 for c in text if c.isascii() and c.isprintable())
-    other = len(text) - cjk - ascii
-    return int(cjk / 1.5 + ascii / 4 + other / 2)
+    """兼容入口：实现已下沉到 app.common.tokens（chat 域不再是它的主人）。
+
+    保留这个名字是因为历史调用点较多；新代码请直接用 estimate_cjk_tokens。
+    """
+    return estimate_cjk_tokens(text)
 
 
-def _format_current_date(d: datetime) -> str:
+def _format_current_date(d: date) -> str:
+    # 形参放宽到 date：调用方传的是 date.today()，strftime/weekday 两者皆可
     return f"{d.strftime('%Y-%m-%d')}（{_CHINESE_WEEKDAY[d.weekday()]}）"
 
 
@@ -73,6 +78,14 @@ def _parse_required_chat_mode(value: str | None) -> ChatQueryMode:
         raise PipelineRAGBaseException(BaseCode.BAD_REQUEST, f"chatMode 非法: {value}") from None
 
 
+class StreamChunkTimeoutError(Exception):
+    """流式生成单个 chunk 超时（空闲超时）。
+
+    抛出以触发失败收尾（ERROR + DONE + turn_status=失败），
+    避免静默截断后被记为成功轮次。
+    """
+
+
 async def _async_generator_with_timeout(
     gen: AsyncIterator[str], timeout: int
 ) -> AsyncIterator[str]:
@@ -81,6 +94,6 @@ async def _async_generator_with_timeout(
             yield await asyncio.wait_for(anext(gen), timeout=timeout)
     except StopAsyncIteration:
         return
-    except TimeoutError:
-        logger.warning("generator chunk timed out, stopping stream gracefully")
-        return
+    except TimeoutError as e:
+        logger.warning("generator chunk timed out, aborting stream")
+        raise StreamChunkTimeoutError(f"流式生成超时（{timeout}s 内无输出），已中断") from e
