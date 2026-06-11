@@ -1,17 +1,6 @@
-"""单实例部署守卫（第二轮架构评审·必须优化 1）
+"""多实例运行环境探测：启动时向 Redis 注册实例并探测其他活跃实例，只观测不阻断。
 
-背景：ChatRuntimeRegistry（app/chat/task_info.py）保存 SSE 流式会话的
-进程内运行状态（运行中任务/取消/状态查询）。该状态是"进程级"的——
-Redis 租约锁只保证同一会话不被并发处理，不保证"停止/状态查询"请求
-落在持有任务的同一实例上。因此**应用必须以单 worker / 单副本方式部署**，
-多 worker 或多副本会导致停止会话/状态查询静默失效。
-
-本模块在启动时向 Redis 注册当前实例并检测是否已存在其他活跃实例：
-- 发现其他实例 → 记录显式告警日志（不阻断启动，提示部署约束）
-- 同会话冲突保护仍由 Redis 租约锁承担（现有机制不变）
-
-若未来需要水平扩展（多副本），前置工作是将会话运行状态迁移到 Redis
-（task_info 序列化 + 跨实例取消指令），再移除本守卫。
+各能力的跨实例保障矩阵见 docs/engineering-notes.md「app/infra/singleton_guard.py」。
 """
 
 from __future__ import annotations
@@ -50,11 +39,8 @@ async def register_and_detect_conflicts(redis: Any) -> tuple[str, bool]:
             if k != key:
                 other_keys.append(k)
         if other_keys:
-            logger.warning(
-                "pipeline-rag 检测到多个应用实例同时运行："
-                "SSE 会话状态为进程内实现（ChatRuntimeRegistry），多 worker / 多副本部署"
-                "将导致「停止会话 / 状态查询 / 会话取消」功能失效。"
-                "必须保持单 worker / 单副本运行；若需水平扩展，请先将会话状态迁移至 Redis。",
+            logger.info(
+                "multiple instances or workers detected; session isolation relies on redis lease locks, cross-instance cancellation on redis pub/sub broadcast",
                 instance=instance_id,
                 other_instances=[str(k) for k in other_keys],
             )
@@ -62,7 +48,7 @@ async def register_and_detect_conflicts(redis: Any) -> tuple[str, bool]:
         return instance_id, False
     except Exception:
         logger.warning(
-            "singleton guard 检测失败（Redis 不可用），无法校验单实例约束",
+            "singleton guard check failed (redis unavailable), cannot verify single-instance constraint",
             exc_info=True,
         )
         return instance_id, False
