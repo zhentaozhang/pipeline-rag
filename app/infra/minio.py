@@ -56,6 +56,7 @@ async def bucket_exists(bucket_name: str) -> bool:
     client = get_minio()
     async with _minio_breaker:
         return await asyncio.to_thread(client.bucket_exists, bucket_name)
+    return False
 
 
 async def upload_bytes(
@@ -100,6 +101,58 @@ async def upload_file(
     return object_name
 
 
+def parsed_text_object_name(doc_id: str) -> str:
+    """解析文本的对象键：`{parsed_text_prefix}/{doc_id}/parsed.txt`。
+
+    存在的理由：`MINIO_PARSED_TEXT_PREFIX` 一直声明但零读取——4 处拼接点
+    各自写死 `f"{doc_id}/parsed.txt"`，且都**漏了前缀**，落到了 bucket 根目录
+    下（与 `object_prefix`="rag/document" 的原始文件分居两处，运维按前缀
+    清理存储时会漏掉解析文本）。这里统一收口，读写两侧必须都走本函数，
+    否则老对象读不到、新对象写不进。
+    """
+    # strip() 先吃掉空白再 strip("/")：只 strip("/") 时 "   " 会残留成 "   "，
+    # 拼出 "   /doc/parsed.txt" 这种既不是根目录也不是前缀的怪键
+    prefix = (getattr(settings.minio, "parsed_text_prefix", "") or "").strip().strip("/")
+    base = f"{prefix}/" if prefix else ""
+    return f"{base}{doc_id}/parsed.txt"
+
+
+def legacy_parsed_text_object_name(doc_id: str) -> str:
+    """历史对象键：`{doc_id}/parsed.txt`（落在 bucket 根，无前缀）。
+
+    2026-11 之前的 4 处拼接点都写死了这个形式，线上 bucket 里已经有一批
+    这样的对象。改前缀不能只改写侧，读侧必须保留回退，否则老文档画像、
+    重新生成画像、批量重生成会全部报"对象不存在"。
+    """
+    return f"{doc_id}/parsed.txt"
+
+
+async def download_parsed_text(doc_id: str) -> bytes:
+    """读取解析文本：先按配置前缀取，未命中回退历史无前缀键。
+
+    回退只在"对象不存在"（S3 NoSuchKey / FileNotFoundError）时触发；网络、
+    鉴权、熔断等其他异常照常抛出——把"老对象"和"存储挂了"区分开，避免后者
+    被静默当成空文本、进而把画像生成标成 skipped。
+    """
+    primary = parsed_text_object_name(doc_id)
+    try:
+        return await download_bytes(primary)
+    except Exception as exc:
+        legacy = legacy_parsed_text_object_name(doc_id)
+        if legacy == primary or not _is_object_missing(exc):
+            raise
+        logger.info("parsed_text_prefix_miss", doc_id=doc_id, key=primary, fallback=legacy)
+        return await download_bytes(legacy)
+
+
+def _is_object_missing(exc: BaseException) -> bool:
+    """判断异常是否表示"对象不存在"（可安全回退到另一种键形式）。"""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    # minio.error.S3Error 带 code 属性；NoSuchKey / NoSuchObject 才是真的不存在
+    return getattr(exc, "code", None) in {"NoSuchKey", "NoSuchObject", "NoSuchBucket"}
+
+
 async def download_bytes(object_name: str) -> bytes:
     """下载对象原始字节"""
     client = get_minio()
@@ -112,13 +165,14 @@ async def download_bytes(object_name: str) -> bytes:
 
     try:
         async with _minio_breaker:
-            return await asyncio.to_thread(_do_download)
+            # asyncio.to_thread 在本 typeshed 版本下推断为 Any，显式标注收敛返回类型
+            data: bytes = await asyncio.to_thread(_do_download)
     except Exception as e:
         logger.error(
             "minio download_bytes failed", object_name=object_name, error=str(e), exc_info=True
         )
         raise
-
+    return data
 
 
 async def delete_object(object_name: str) -> None:
