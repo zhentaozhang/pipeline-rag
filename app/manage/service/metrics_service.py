@@ -31,6 +31,7 @@ class MetricsOverview:
         today_cost: float = 0.0,
         total_tokens: int = 0,
         total_cost: float = 0.0,
+        cache_hit_ratio: float = 0.0,
     ):
         self.total_exchanges = total_exchanges
         self.failed_exchanges = failed_exchanges
@@ -40,6 +41,7 @@ class MetricsOverview:
         self.today_cost = today_cost
         self.total_tokens = total_tokens
         self.total_cost = total_cost
+        self.cache_hit_ratio = cache_hit_ratio
 
     @property
     def error_rate(self) -> float:
@@ -82,24 +84,23 @@ class MetricsService:
         failed_result = await self.db.execute(failed_count_stmt)
         failed_exchanges = failed_result.scalar() or 0
 
-        avg_response_stmt = select(
-            sa_func.avg(ConversationExchange.total_response_time_ms)
-        ).where(ConversationExchange.total_response_time_ms.isnot(None))
+        avg_response_stmt = select(sa_func.avg(ConversationExchange.total_response_time_ms)).where(
+            ConversationExchange.total_response_time_ms.isnot(None)
+        )
         avg_result = await self.db.execute(avg_response_stmt)
         avg_response_time_ms = float(avg_result.scalar() or 0.0)
 
         from app.chat.task_info import ChatRuntimeRegistry
 
-        active_conversations = ChatRuntimeRegistry.active_count()
+        # 4 worker 部署下本地注册表只反映 1/4 的活跃会话，需按集群口径统计
+        active_conversations = await ChatRuntimeRegistry.active_count_cluster()
 
-        today_usage_stmt = (
-            select(
-                sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.total_tokens), 0),
-                sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.cost_usd), 0.0),
-            ).where(
-                ChatModelUsageTrace.created_at >= today_start,
-                ChatModelUsageTrace.created_at < today_end,
-            )
+        today_usage_stmt = select(
+            sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.total_tokens), 0),
+            sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.cost_usd), 0.0),
+        ).where(
+            ChatModelUsageTrace.created_at >= today_start,
+            ChatModelUsageTrace.created_at < today_end,
         )
         today_result = await self.db.execute(today_usage_stmt)
         today_row = today_result.one()
@@ -115,6 +116,28 @@ class MetricsService:
         total_tokens = int(total_row[0] or 0)
         total_cost = float(total_row[1] or 0.0)
 
+        # Prompt Caching（P0）：从进程内 Prometheus registry 读缓存命中/未命中总量
+        cache_hit_ratio = 0.0
+        try:
+            import prometheus_client
+
+            hit_total = (
+                prometheus_client.REGISTRY.get_sample_value(
+                    "llm_cache_hit_token_total", {"model": "deepseek-chat"}
+                )
+                or 0.0
+            )
+            miss_total = (
+                prometheus_client.REGISTRY.get_sample_value(
+                    "llm_cache_miss_token_total", {"model": "deepseek-chat"}
+                )
+                or 0.0
+            )
+            if hit_total + miss_total > 0:
+                cache_hit_ratio = round(hit_total / (hit_total + miss_total), 4)
+        except Exception:  # Prometheus 未初始化时看板降级为 0，不阻断概览
+            cache_hit_ratio = 0.0
+
         return MetricsOverview(
             total_exchanges=total_exchanges,
             failed_exchanges=failed_exchanges,
@@ -124,6 +147,7 @@ class MetricsService:
             today_cost=today_cost,
             total_tokens=total_tokens,
             total_cost=total_cost,
+            cache_hit_ratio=cache_hit_ratio,
         )
 
     async def get_usage_trend(self, days: int = 14) -> list[dict]:
@@ -154,5 +178,3 @@ class MetricsService:
             }
             for row in rows
         ]
-
-

@@ -65,8 +65,12 @@ async def generate_profile(db: AsyncSession, doc_id: str, parsed_text: str) -> N
         )
         db.add(profile)
     else:
+        assert profile is not None
         profile.profile_version = (profile.profile_version or 0) + 1
 
+    # scalar_one_or_none 返回 optional；创建分支已创建并赋值，更新分支经过 else
+    # 已确认非 None。显式 assert 让后续属性写入保持严格类型安全。
+    assert profile is not None
     profile.document_summary = summary
     profile.document_type = document_type
     profile.core_topics = json.dumps(core_topics, ensure_ascii=False)
@@ -309,7 +313,9 @@ def _combined_text(document: Document, parsed_text: str, section_titles: list[st
 
 def _contains_any(text: str, *values: str) -> bool:
     normalized = (text or "").lower()
-    return any((v or "").lower() in normalized for v in values)
+    # 空值必须跳过：`"".lower() in normalized` 恒为 True，只要调用方传了一个
+    # 空串/None 的配置项，整个判定就会变成"永远命中"，分类直接落到第一个分支。
+    return any(v and v.lower() in normalized for v in values if v)
 
 
 def _strip_extension(file_name: str) -> str:
