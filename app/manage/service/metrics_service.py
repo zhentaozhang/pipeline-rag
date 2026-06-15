@@ -31,6 +31,7 @@ class MetricsOverview:
         today_cost: float = 0.0,
         total_tokens: int = 0,
         total_cost: float = 0.0,
+        cache_hit_ratio: float = 0.0,
     ):
         self.total_exchanges = total_exchanges
         self.failed_exchanges = failed_exchanges
@@ -40,6 +41,7 @@ class MetricsOverview:
         self.today_cost = today_cost
         self.total_tokens = total_tokens
         self.total_cost = total_cost
+        self.cache_hit_ratio = cache_hit_ratio
 
     @property
     def error_rate(self) -> float:
@@ -82,24 +84,23 @@ class MetricsService:
         failed_result = await self.db.execute(failed_count_stmt)
         failed_exchanges = failed_result.scalar() or 0
 
-        avg_response_stmt = select(
-            sa_func.avg(ConversationExchange.total_response_time_ms)
-        ).where(ConversationExchange.total_response_time_ms.isnot(None))
+        avg_response_stmt = select(sa_func.avg(ConversationExchange.total_response_time_ms)).where(
+            ConversationExchange.total_response_time_ms.isnot(None)
+        )
         avg_result = await self.db.execute(avg_response_stmt)
         avg_response_time_ms = float(avg_result.scalar() or 0.0)
 
         from app.chat.task_info import ChatRuntimeRegistry
 
-        active_conversations = ChatRuntimeRegistry.active_count()
+        # 4 worker 部署下本地注册表只反映 1/4 的活跃会话，需按集群口径统计
+        active_conversations = await ChatRuntimeRegistry.active_count_cluster()
 
-        today_usage_stmt = (
-            select(
-                sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.total_tokens), 0),
-                sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.cost_usd), 0.0),
-            ).where(
-                ChatModelUsageTrace.created_at >= today_start,
-                ChatModelUsageTrace.created_at < today_end,
-            )
+        today_usage_stmt = select(
+            sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.total_tokens), 0),
+            sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.cost_usd), 0.0),
+        ).where(
+            ChatModelUsageTrace.created_at >= today_start,
+            ChatModelUsageTrace.created_at < today_end,
         )
         today_result = await self.db.execute(today_usage_stmt)
         today_row = today_result.one()
@@ -115,6 +116,29 @@ class MetricsService:
         total_tokens = int(total_row[0] or 0)
         total_cost = float(total_row[1] or 0.0)
 
+        # Prompt Caching（P0）：命中率从**落库**的 usage 表算，而不是进程内 registry。
+        #
+        # 旧实现读 prometheus_client.REGISTRY 且写死 label {"model": "deepseek-chat"}：
+        #   1) 真实默认模型是 settings.llm.model（deepseek-v4-flash），label 永远不匹配；
+        #   2) 即便匹配，uvicorn --workers 4 下每个 worker 有自己的 registry，
+        #      /metrics 走 MultiProcessCollector，而这里直读进程内 collector，
+        #      4 个 worker 里只能看到 1/4 的调用。
+        # 改为按表聚合后，命中率与"全部 worker、全部历史"口径一致。
+        cache_hit_ratio = 0.0
+        try:
+            cache_stmt = select(
+                sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.prompt_cache_hit_tokens), 0),
+                sa_func.coalesce(sa_func.sum(ChatModelUsageTrace.prompt_tokens), 0),
+            )
+            cache_row = (await self.db.execute(cache_stmt)).one()
+            hit_tokens = int(cache_row[0] or 0)
+            prompt_total = int(cache_row[1] or 0)
+            if prompt_total > 0:
+                cache_hit_ratio = round(min(1.0, hit_tokens / prompt_total), 4)
+        except Exception:  # 表未建/方言差异时看板降级为 0，不阻断概览
+            logger.warning("cache hit ratio query failed", exc_info=True)
+            cache_hit_ratio = 0.0
+
         return MetricsOverview(
             total_exchanges=total_exchanges,
             failed_exchanges=failed_exchanges,
@@ -124,6 +148,7 @@ class MetricsService:
             today_cost=today_cost,
             total_tokens=total_tokens,
             total_cost=total_cost,
+            cache_hit_ratio=cache_hit_ratio,
         )
 
     async def get_usage_trend(self, days: int = 14) -> list[dict]:
@@ -154,5 +179,3 @@ class MetricsService:
             }
             for row in rows
         ]
-
-
