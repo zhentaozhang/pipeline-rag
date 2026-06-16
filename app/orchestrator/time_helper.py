@@ -159,11 +159,34 @@ class TimeSensitiveQueryHelper:
         if TimeSensitiveQueryHelper._looks_calendar_question(query):
             return False
         normalized = TimeSensitiveQueryHelper._normalize(query)
-        return TimeSensitiveQueryHelper._looks_current_info_domain(
-            normalized
-        ) or TimeSensitiveQueryHelper._contains_any(
-            normalized, ["最新", "实时", "当前", "现在", "目前", "刚刚"]
-        )
+        if TimeSensitiveQueryHelper._looks_current_info_domain(normalized):
+            return True
+        # 仅针对具备明显外部实时资讯/事件特征的询问判定为需要实时检索，
+        # 避免知识库内部制度/状态问答中的「最新/当前/现在/目前」被误判为联网搜索。
+        _dynamic_event_indicators = [
+            "发生什么",
+            "发生啥",
+            "出了什么",
+            "最新消息",
+            "最新动态",
+            "最新进展",
+            "最新资讯",
+            "实时新闻",
+            "实时热点",
+            "实时动态",
+            "刚刚发生",
+        ]
+        return TimeSensitiveQueryHelper._contains_any(normalized, _dynamic_event_indicators)
+
+    @staticmethod
+    def is_fresh_info_domain(query: str) -> bool:
+        """是否命中实时信息领域词（天气 / 股价 / 汇率 / 新闻 …）。
+
+        与 ``requires_fresh_search`` 的区别：本方法只看领域词，不排除历史意图与
+        显式日期。供"是否该分流到联网问答"这类调用方复用同一份词表，避免各模块
+        各自维护一份近似词表而逐渐漂移。
+        """
+        return TimeSensitiveQueryHelper._looks_current_info_domain(query)
 
     @staticmethod
     def build_effective_search_query(query: str, current_date: str) -> str:
@@ -186,11 +209,15 @@ class TimeSensitiveQueryHelper:
     def contains_explicit_date(query: str) -> bool:
         return bool(query and query.strip() and _EXPLICIT_DATE_PATTERN.search(query))
 
+    _contains_explicit_date = contains_explicit_date
+
     @staticmethod
     def has_relative_time_reference(query: str) -> bool:
         return TimeSensitiveQueryHelper._contains_any(
             TimeSensitiveQueryHelper._normalize(query), _RELATIVE_TIME_REFS
         )
+
+    _has_relative_time_reference = has_relative_time_reference
 
     @staticmethod
     def derive_temporal_hint(query: str) -> str:
@@ -228,12 +255,6 @@ class TimeSensitiveQueryHelper:
         )
 
     @staticmethod
-    def _has_relative_time_reference(query: str) -> bool:
-        return TimeSensitiveQueryHelper._contains_any(
-            TimeSensitiveQueryHelper._normalize(query), _RELATIVE_TIME_REFS
-        )
-
-    @staticmethod
     def _looks_calendar_question(query: str) -> bool:
         return TimeSensitiveQueryHelper._contains_any(
             TimeSensitiveQueryHelper._normalize(query), _CALENDAR_KEYWORDS
@@ -244,7 +265,3 @@ class TimeSensitiveQueryHelper:
         return TimeSensitiveQueryHelper._contains_any(
             TimeSensitiveQueryHelper._normalize(query), _FRESH_INFO_KEYWORDS
         )
-
-    @staticmethod
-    def _contains_explicit_date(query: str) -> bool:
-        return bool(query and query.strip() and _EXPLICIT_DATE_PATTERN.search(query))
