@@ -1,4 +1,4 @@
-"""Stage 8/11 — 知识路由（由 .when() 守卫，仅当 AUTO_DOCUMENT / DOCUMENT 模式执行）
+"""Stage 7 — 知识路由（由 .when() 守卫，仅当 AUTO_DOCUMENT / DOCUMENT 模式执行）
 
 AUTO_DOCUMENT 模式做完整路由（含澄清决策），DOCUMENT 模式只做影子路由记录。
 可能 TERMINATE → CLARIFICATION 计划。
@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import structlog
 
-from app.chat.schema import ExecutionPlan
-from app.common.enums import ChatQueryMode, ExecutionMode
+from app.common.background import spawn_background
+from app.common.enums import ChatQueryMode
 from app.common.pipeline import Stage, StageResult, StageSignal
 from app.common.utils import safe_int
 from app.config import get_settings
+from app.contracts import ExecutionPlan
 from app.orchestrator.context import PrepareContext
 from app.orchestrator.fallback_router import FallbackRouter
 from app.orchestrator.plan_builder import PlanBuilder
@@ -22,7 +23,6 @@ logger = structlog.get_logger(__name__)
 
 
 class KnowledgeRoutingStage(Stage[PrepareContext, ExecutionPlan]):
-
     async def process(self, ctx: PrepareContext) -> StageResult[PrepareContext, ExecutionPlan]:
         settings = get_settings()
         is_auto_doc = ctx.chat_mode == ChatQueryMode.AUTO_DOCUMENT
@@ -38,7 +38,11 @@ class KnowledgeRoutingStage(Stage[PrepareContext, ExecutionPlan]):
             if plan is not None:
                 return StageResult(signal=StageSignal.TERMINATE, plan=plan)
         elif is_doc_mode:
-            await self._record_shadow_route(ctx, route_svc, routed_document_id)
+            # 影子路由只用于观测，后台执行，避免每请求多一次同步 DB 写。
+            spawn_background(
+                lambda: self._record_shadow_route(ctx, route_svc, routed_document_id),
+                name="route-trace-shadow",
+            )
 
         return StageResult(signal=StageSignal.CONTINUE, context=ctx)
 
@@ -49,15 +53,19 @@ class KnowledgeRoutingStage(Stage[PrepareContext, ExecutionPlan]):
         settings,
     ) -> ExecutionPlan | None:
         route_decision = await route_svc.route(ctx.question, ctx.rewritten_question, ctx.tenant_id)
-        await route_svc.record_auto_route(
-            ctx.conversation_id,
-            ctx.exchange_id,
-            ctx.question,
-            ctx.rewritten_question,
-            route_decision,
+        # 路由留痕只是观测数据：不占首 token 的同步路径。
+        spawn_background(
+            lambda: route_svc.record_auto_route(
+                ctx.conversation_id,
+                ctx.exchange_id,
+                ctx.question,
+                ctx.rewritten_question,
+                route_decision,
+            ),
+            name="route-trace-auto",
         )
         candidate_documents = await FallbackRouter.select_auto_candidates(
-            route_decision, ctx.question, ctx.rewritten_question
+            route_decision, ctx.question, ctx.rewritten_question, ctx.tenant_id
         )
 
         if PlanBuilder.should_ask_clarification(
@@ -66,23 +74,7 @@ class KnowledgeRoutingStage(Stage[PrepareContext, ExecutionPlan]):
             settings.rag.knowledge_route_confidence_threshold,
             ctx.question,
         ):
-            return ExecutionPlan(
-                mode=ExecutionMode.CLARIFICATION,
-                chat_mode=ChatQueryMode.AUTO_DOCUMENT,
-                retrieval_document_ids=[c.document_id for c in candidate_documents],
-                retrieval_task_ids=[
-                    c.last_index_task_id for c in candidate_documents if c.last_index_task_id
-                ],
-                clarification_reply=PlanBuilder.build_clarification_reply(
-                    ctx.question, route_decision, candidate_documents
-                ),
-                clarification_options=PlanBuilder.build_clarification_options(candidate_documents),
-                clarification_reason=PlanBuilder.build_clarification_reason(
-                    route_decision, candidate_documents
-                ),
-                no_evidence_reply=settings.rag.no_evidence_reply,
-                **PlanBuilder.build_common_kwargs(ctx),
-            )
+            return PlanBuilder.build_clarification_plan(ctx, route_decision, candidate_documents)
 
         # Top doc selection → write to context
         ctx.top_doc_ids = [
