@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from app.chat.schema import ExecutionPlan
 from app.chat.task_info import ChatTaskInfo
 from app.common.enums import ExecutionMode
+from app.contracts import ExecutionPlan
 from app.executors.clarification import ClarificationExecutor
 from app.executors.refusal import RefusalExecutor
 from app.executors.registry import ExecutorRegistry, _build_default_registry
@@ -52,6 +52,20 @@ class TestRegistryGet:
         executor = ExecutorRegistry(db=None, task=task).get(ExecutionMode.REFUSAL)
         assert isinstance(executor, RefusalExecutor)
 
+    def test_rag_chat_aliased_to_retrieval(self):
+        from app.executors.rag import RagChatExecutor
+
+        task = _task()
+        executor = ExecutorRegistry(db=None, task=task).get(ExecutionMode.RAG_CHAT)
+        assert isinstance(executor, RagChatExecutor)
+
+    def test_multi_agent_instantiated(self):
+        from app.executors.parallel_executor import ParallelExecutor
+
+        task = _task()
+        executor = ExecutorRegistry(db=None, task=task).get(ExecutionMode.MULTI_AGENT)
+        assert isinstance(executor, ParallelExecutor)
+
 
 class TestClarificationExecutor:
     @pytest.mark.asyncio
@@ -80,7 +94,9 @@ class TestClarificationExecutor:
 
     @pytest.mark.asyncio
     async def test_plan_without_reply_falls_back_to_default(self):
-        plan = ExecutionPlan(mode=ExecutionMode.CLARIFICATION, original_question="q", rewritten_question="q")
+        plan = ExecutionPlan(
+            mode=ExecutionMode.CLARIFICATION, original_question="q", rewritten_question="q"
+        )
         chunks = [c async for c in ClarificationExecutor(_task()).execute(plan)]
         events = _parse_events(chunks)
         assert "无法稳定判断" in events[-1]["content"]
@@ -128,7 +144,9 @@ class TestRefusalExecutor:
 
     @pytest.mark.asyncio
     async def test_plan_without_reply_falls_back(self):
-        plan = ExecutionPlan(mode=ExecutionMode.REFUSAL, original_question="q", rewritten_question="q")
+        plan = ExecutionPlan(
+            mode=ExecutionMode.REFUSAL, original_question="q", rewritten_question="q"
+        )
         chunks = [c async for c in RefusalExecutor(_task()).execute(plan)]
         events = _parse_events(chunks)
         assert events[-1]["content"] == "根据企业安全规范，我无法回答该问题。"
