@@ -1,7 +1,6 @@
 .git/
 .gitignore
 .venv/
-.omc/
 .idea/
 .vscode/
 __pycache__/
@@ -14,8 +13,6 @@ __pycache__/
 .env
 .env.*
 logs/
-uploads/
-tmp/
 .DS_Store
 .pytest_cache/
 .mypy_cache/
@@ -23,15 +20,26 @@ tmp/
 .coverage
 htmlcov/
 .tox/
-vue/node_modules/
-vue/dist/
 .docker/
+
+# ── 前后端/独立微服务分开部署：后端主镜像不含其他源码/产物 ─────────────
+frontend/
+jev_service/
+docker/
+
+# ── 非运行时资产（缩小构建上下文与镜像）──────────────────────────────────────
+tests/
+demo_docs/
+scripts/
+bin/
+docs/
+reports/
+evals/
+.codegraph/
+.playwright-mcp/
+.tmpbench/
+*.md
 docker-compose.yml
+docker-compose.*.yml
 Dockerfile
-README.md
-AGENTS.md
-CLAUDE.md
-REASONIX.md
-ALEMBIC.md
-.gitkeep
-sql/
+Makefile
