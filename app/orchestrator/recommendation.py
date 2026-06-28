@@ -1,11 +1,10 @@
 """事后诸葛亮推荐追问机制 — 利用 LLM 推测用户可能的下一步追问。"""
 
 import asyncio
-import json
 
 import structlog
 
-from app.chat.memory import MemoryContext
+from app.chat.history import MemoryContext
 from app.common.llm_client import get_chat_client, llm_breaker
 from app.config import get_settings
 
@@ -61,8 +60,31 @@ class RecommendationService:
             if not content:
                 return []
 
-            data = json.loads(content)
-            return data.get("recommendations", [])[:3]
+            from app.observability import get_active_tracer
+            from app.observability.llm_observe import record_generation
+
+            active_tracer = get_active_tracer()
+            if active_tracer:
+                usage = getattr(response, "usage", None)
+                p_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+                c_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+                record_generation(
+                    active_tracer,
+                    "recommendation_llm",
+                    model=getattr(response, "model", None) or settings.llm.model,
+                    input=prompt,
+                    output=content,
+                    prompt_tokens=p_tokens,
+                    completion_tokens=c_tokens,
+                )
+
+            from app.observability.metrics.base import parse_json_safe
+
+            data = parse_json_safe(content, default={}) or {}
+            recommendations: list[str] = (
+                data.get("recommendations", []) if isinstance(data, dict) else []
+            )
+            return recommendations[:3]
         except Exception as e:
             logger.warning("failed to generate recommendations", error=str(e))
             return []
