@@ -31,6 +31,53 @@ class ParseResult(NamedTuple):
     content_quality_level: int = 0  # 内容质量 (3=HIGH, 2=MEDIUM, 1=LOW)
 
 
+def _unstructured_available() -> bool:
+    """unstructured 为可选依赖（镜像减重）：缺失时解析链降级 markitdown"""
+    import importlib.util
+
+    return importlib.util.find_spec("unstructured") is not None
+
+
+def _read_file_text_safe(path: Path) -> str:
+    """按优先级尝试多编码读取文本，若均失败则使用 errors='replace' 兜底"""
+    encodings = ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5")
+    for enc in encodings:
+        try:
+            return path.read_text(encoding=enc)
+        except UnicodeDecodeError:  # 按候选编码逐个尝试，解不开就换下一个
+            continue
+        except Exception:  # 所有候选编码都失败时降级为原始字节的 lossy 解码
+            break
+    # 终极兜底：replace 丢弃不可解码字符
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _df_to_markdown(df: Any) -> str:
+    """零依赖将 DataFrame 转换为 Markdown 表格，彻底杜绝缺失 tabulate 抛出 ImportError"""
+    if df is None or getattr(df, "empty", True):
+        return ""
+    try:
+        cols = [
+            str(c).replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
+            for c in df.columns
+        ]
+        lines = ["| " + " | ".join(cols) + " |"]
+        lines.append("| " + " | ".join(["---"] * len(cols)) + " |")
+        for _, row in df.iterrows():
+            vals = [
+                str(v).replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
+                if v is not None and str(v) != "nan"
+                else ""
+                for v in row
+            ]
+            padded = vals[: len(cols)] + [""] * max(0, len(cols) - len(vals))
+            lines.append("| " + " | ".join(padded) + " |")
+        return "\n".join(lines)
+    except Exception as e:
+        logger.warning("df to markdown conversion error", error=str(e))
+        return ""
+
+
 class DocumentParser:
     """
     多格式文档解析器。
@@ -60,6 +107,10 @@ class DocumentParser:
                 res = await self._parse_text(path)
             elif suffix in ("html", "htm"):
                 res = await self._parse_html(path)
+            elif suffix in ("xls", "xlsx"):
+                res = await self._parse_excel(path)
+            elif suffix == "csv":
+                res = await self._parse_csv(path)
             else:
                 res = await self._parse_fallback(path)
         except Exception:
@@ -112,7 +163,8 @@ class DocumentParser:
     def _cleanup_text(raw_text: str) -> str:
         if not raw_text:
             return ""
-        cleaned = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = raw_text.lstrip("\ufeff").replace("\ufeff", "")
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
         cleaned = cleaned.replace("\x00", " ")
         cleaned = re.sub(r"[\t\x0b\f]+", " ", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
@@ -171,10 +223,37 @@ class DocumentParser:
         return 3  # HIGH
 
     async def _parse_pdf(self, path: Path) -> ParseResult:
-        """使用 Unstructured 解析 PDF"""
+        """解析 PDF：MinerU 增强通道（P2-4，启用时优先，失败降级 unstructured）"""
+        from app.config import get_settings
+
+        if get_settings().mineru.enabled:
+            try:
+                from app.document.mineru_parser import MineruParser
+
+                result = await MineruParser().parse_pdf(path)
+                if result.markdown and result.markdown.strip():
+                    metadata = dict(result.metadata or {})
+                    logger.info("pdf parsed via mineru", file=str(path), chars=len(result.markdown))
+                    return ParseResult(
+                        text=result.markdown.strip(),
+                        metadata=metadata,
+                        file_type="pdf",
+                    )
+                logger.warning("mineru returned empty result, falling back", file=str(path))
+            except Exception as e:
+                logger.warning(
+                    "mineru parse failed, falling back to unstructured",
+                    file=str(path),
+                    error=str(e),
+                )
+
+        # ── 默认：Unstructured（可选依赖）；缺失时降级 markitdown ──
+        if not _unstructured_available():
+            return await self._parse_via_markitdown(path, "pdf")
+
         from unstructured.partition.pdf import partition_pdf
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _do_parse():
             return partition_pdf(filename=str(path), strategy="auto")
@@ -194,12 +273,15 @@ class DocumentParser:
         return ParseResult(text=text, metadata=metadata, file_type="pdf")
 
     async def _parse_word(self, path: Path) -> ParseResult:
-        """使用 Unstructured 解析 Word 文档"""
+        """使用 Unstructured 解析 Word 文档（可选依赖，缺失降级 markitdown）"""
+        if not _unstructured_available():
+            return await self._parse_via_markitdown(path, "docx")
+
         from unstructured.partition.docx import partition_docx
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
-        def _do_parse() -> list[object]:
+        def _do_parse():
             return partition_docx(filename=str(path))
 
         elements = await loop.run_in_executor(None, _do_parse)
@@ -207,47 +289,63 @@ class DocumentParser:
         return ParseResult(text=text, metadata={}, file_type="docx")
 
     async def _parse_ppt(self, path: Path) -> ParseResult:
-        """使用 Unstructured 解析 PowerPoint"""
+        """使用 Unstructured 解析 PowerPoint（可选依赖，缺失降级 markitdown）"""
+        if not _unstructured_available():
+            return await self._parse_via_markitdown(path, "pptx")
+
         from unstructured.partition.pptx import partition_pptx
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
-        def _do_parse() -> list[object]:
+        def _do_parse():
             return partition_pptx(filename=str(path))
 
         elements = await loop.run_in_executor(None, _do_parse)
         text = "\n\n".join([str(el) for el in elements])
         return ParseResult(text=text, metadata={}, file_type="pptx")
 
+    async def _parse_via_markitdown(self, path: Path, file_type: str) -> ParseResult:
+        """统一降级：unstructured 不可用时的兜底解析（PDF/Word/PPT）"""
+        from markitdown import MarkItDown
+
+        md = MarkItDown()
+
+        def _do_parse() -> Any:
+            return md.convert(str(path))
+
+        try:
+            result = await asyncio.to_thread(_do_parse)
+            text = result.text_content or ""
+            if not text.strip():
+                raise ValueError("markitdown returned empty content")
+            return ParseResult(text=text.strip(), metadata={}, file_type=file_type)
+        except Exception as e:
+            raise RuntimeError(
+                f"解析失败：unstructured 未安装且 markitdown 降级失败（{e}）。"
+                "可安装可选依赖 `pip install 'pipeline-rag[full-parsing]'` 或启用 MinerU 增强通道。"
+            ) from e
+
     async def _parse_html(self, path: Path) -> ParseResult:
         """使用 MarkItDown 解析 HTML"""
         from markitdown import MarkItDown
 
         md = MarkItDown()
-        loop = asyncio.get_event_loop()
 
         def _do_parse() -> Any:
             return md.convert(str(path))
 
-        result = await loop.run_in_executor(None, _do_parse)
+        result = await asyncio.to_thread(_do_parse)
         return ParseResult(text=result.text_content or "", metadata={}, file_type="html")
 
     async def _parse_text(self, path: Path) -> ParseResult:
-        """直接读取 Markdown/txt（不阻塞事件循环）"""
-        loop = asyncio.get_event_loop()
-        try:
-            text = await loop.run_in_executor(None, path.read_text, "utf-8")
-        except UnicodeDecodeError:
-            text = await loop.run_in_executor(None, path.read_text, "gbk")
+        """直接读取 Markdown/txt（不阻塞事件循环，支持 BOM 与多编码嗅探）"""
+        text = await asyncio.to_thread(_read_file_text_safe, path)
         return ParseResult(text=text, metadata={}, file_type=path.suffix.lstrip("."))
 
     @staticmethod
     def _parse_text_direct(path: Path) -> ParseResult:
-        """Tika 失败回退：直接按文本读取"""
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            text = path.read_text(encoding="gbk")
+        """解析失败回退：直接按安全多编码文本读取"""
+        text = _read_file_text_safe(path)
         return ParseResult(text=text, metadata={}, file_type=path.suffix.lstrip("."))
 
     async def _parse_fallback(self, path: Path) -> ParseResult:
@@ -255,7 +353,87 @@ class DocumentParser:
         from markitdown import MarkItDown
 
         md = MarkItDown()
-        loop = asyncio.get_event_loop()
-
-        result = await loop.run_in_executor(None, md.convert, str(path))
+        result = await asyncio.to_thread(md.convert, str(path))
         return ParseResult(text=result.text_content or "", metadata={}, file_type="unknown")
+
+    async def _parse_csv(self, path: Path) -> ParseResult:
+        """解析 CSV 文件，流式读取并转为 Markdown 表格（采样前 1000 行，多编码兼容）"""
+        import csv
+
+        def _do_csv() -> str:
+            lines: list[str] = []
+            encodings = ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5")
+            rows: list[list[str]] = []
+
+            for enc in encodings:
+                try:
+                    rows = []
+                    with path.open(mode="r", encoding=enc, errors="strict") as f:
+                        reader = csv.reader(f)
+                        for i, row in enumerate(reader):
+                            rows.append(row)
+                            if i >= 1000:
+                                break
+                    break
+                except UnicodeDecodeError:  # 非 UTF-8 字节片段跳过，不中断整表读取
+                    continue
+                except Exception:  # 单行解码失败跳过该行，其余行照常解析
+                    break
+
+            if not rows:
+                try:
+                    with path.open(mode="r", encoding="utf-8", errors="replace") as f:
+                        reader = csv.reader(f)
+                        for i, row in enumerate(reader):
+                            rows.append(row)
+                            if i >= 1000:
+                                break
+                except Exception as e:
+                    logger.warning("failed to stream read csv with fallback", error=str(e))
+                    return ""
+
+            if not rows:
+                return ""
+
+            def _clean_cell(val: str) -> str:
+                return str(val).replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
+
+            header = rows[0]
+            col_count = len(header)
+            if col_count == 0:
+                return ""
+
+            lines.append("| " + " | ".join(_clean_cell(c) for c in header) + " |")
+            lines.append("| " + " | ".join(["---"] * col_count) + " |")
+            for row in rows[1:1000]:
+                padded_row = list(row[:col_count]) + [""] * max(0, col_count - len(row))
+                lines.append("| " + " | ".join(_clean_cell(c) for c in padded_row) + " |")
+            return "\n".join(lines)
+
+        text = await asyncio.to_thread(_do_csv)
+        return ParseResult(text=text, metadata={"source_encoding": "csv"}, file_type="csv")
+
+    async def _parse_excel(self, path: Path) -> ParseResult:
+        """解析 Excel (.xlsx, .xls) 表格，优先 MarkItDown 转换，降级使用零依赖 Markdown 生成"""
+        try:
+            return await self._parse_via_markitdown(path, path.suffix.lstrip("."))
+        except Exception:
+
+            def _read_excel() -> str:
+                try:
+                    import pandas as pd
+
+                    sheets = pd.read_excel(path, sheet_name=None)
+                    md_parts = []
+                    for name, df in sheets.items():
+                        md_parts.append(f"### Sheet: {name}\n")
+                        md_parts.append(_df_to_markdown(df.head(500)))
+                    return "\n\n".join(md_parts)
+                except Exception as e:
+                    logger.warning("fallback excel read failed", error=str(e))
+                    return ""
+
+            text = await asyncio.to_thread(_read_excel)
+            if not text.strip():
+                raise
+            return ParseResult(text=text, metadata={}, file_type=path.suffix.lstrip("."))
