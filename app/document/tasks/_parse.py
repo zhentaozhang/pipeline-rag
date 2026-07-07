@@ -1,3 +1,5 @@
+"""Celery 任务：解析原始文档为结构化文本。"""
+
 import structlog
 
 from app.celery_app import celery_app, run_async
@@ -6,6 +8,7 @@ from app.common.enums import (
     DocumentTaskStageEnum,
     DocumentTaskStatusEnum,
 )
+from app.db.models.document import Document as DocModel
 from app.document.tasks._base import (
     _get_mysql_session,
     _record_task,
@@ -51,9 +54,14 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
 
     try:
         # 从 MinIO 下载文件到临时目录，因为 DocumentParser 需要本地路径
+        # 若 file_path 本身就是本地有效文件，则直接解析，避免 MinIO 报错
         async def _download_and_parse():
             import os
             import tempfile
+
+            if os.path.exists(file_path) and os.path.isfile(file_path):
+                parser = DocumentParser()
+                return await parser.parse(file_path)
 
             from app.infra.minio import download_bytes
 
@@ -68,62 +76,42 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
             finally:
                 os.unlink(tmp_path)
 
-        result = run_async(_download_and_parse())
+        async def _execute_full_parse():
+            result = await _download_and_parse()
+            if not result.text or not result.text.strip():
+                raise ValueError(f"文档《{doc_id}》解析内容为空，未提取到有效文本")
 
-        # 持久化解析文本到存储
-        async def _save_parsed_text():
+            import os
+            import tempfile
+
+            from app.infra.minio import parsed_text_object_name, upload_file
+
+            # 对象键统一由 parsed_text_object_name 生成：历史上这里写死
+            # f"{doc_id}/parsed.txt"，让 MINIO_PARSED_TEXT_PREFIX 设了不生效，
+            # 解析文本落在 bucket 根而不是 rag/parsed-text/ 下。
+            text_path = parsed_text_object_name(doc_id)
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", delete=False, encoding="utf-8"
+            ) as tmp:
+                tmp.write(result.text)
+                tmp_path = tmp.name
             try:
-                from app.infra.minio import upload_file
-
-                text_path = f"{doc_id}/parsed.txt"
-                import os
-                import tempfile
-
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".txt", delete=False, encoding="utf-8"
-                ) as tmp:
-                    tmp.write(result.text)
-                    tmp_path = tmp.name
                 await upload_file(text_path, tmp_path, "text/plain")
-                os.unlink(tmp_path)
-                logger.info("parsed text saved to storage", doc_id=doc_id, path=text_path)
-            except Exception as e:
-                logger.error(
-                    "failed to save parsed text to storage",
-                    doc_id=doc_id,
-                    error=str(e),
-                    exc_info=True,
-                )
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            logger.info("parsed text saved to storage", doc_id=doc_id, path=text_path)
 
-        run_async(_save_parsed_text())
-
-        # 持久化结构节点
-        structure_node_count = 0
-        if result.nodes:
-            from app.manage.service.document_structure_node_service import save_nodes
-
-            async def _save_nodes():
-                nonlocal structure_node_count
-                try:
-                    async with _get_mysql_session() as session, session.begin():
-                        await save_nodes(session, doc_id, self.request.id, result.nodes)
-                        structure_node_count = len(result.nodes)
-                except Exception as e:
-                    logger.error(
-                        "failed to save document structure nodes in parser",
-                        error=str(e),
-                        exc_info=True,
-                    )
-
-            run_async(_save_nodes())
-
-        # Update document with parse results (parseStatus, strategyStatus, charCount, tokenCount, etc.)
-        async def _update_doc_after_parse():
+            structure_node_count = 0
             from sqlalchemy import update
 
-            from app.db.models.document import Document as DocModel
+            from app.manage.service.document_structure_node_service import save_nodes
 
             async with _get_mysql_session() as session, session.begin():
+                if result.nodes:
+                    await save_nodes(session, doc_id, self.request.id, result.nodes)
+                    structure_node_count = len(result.nodes)
+
                 stmt = (
                     update(DocModel)
                     .where(DocModel.doc_id == doc_id)
@@ -134,7 +122,7 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
                         token_count=result.token_count,
                         structure_level=result.structure_level,
                         content_quality_level=result.content_quality_level,
-                        parse_text_path=f"{doc_id}/parsed.txt",
+                        parse_text_path=text_path,
                         parse_error_msg=None,
                         last_parse_task_id=self.request.id,
                         structure_node_count=structure_node_count,
@@ -142,7 +130,9 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
                 )
                 await session.execute(stmt)
 
-        run_async(_update_doc_after_parse())
+            return result, structure_node_count
+
+        result, structure_node_count = run_async(_execute_full_parse())
 
         _save_log(
             doc_id,
@@ -166,6 +156,7 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
     from app.manage.service.document_async_service import save_log as _save_log_fn
 
     async def _recommend_and_confirm_strategy():
+        doc_internal_id: int | None = None
         try:
             from sqlalchemy import select as sa_select
 
@@ -178,8 +169,6 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
             async with _get_mysql_session() as session, session.begin():
                 await recommend_strategy(session, doc_id)
             async with _get_mysql_session() as session, session.begin():
-                from app.db.models.document import Document as DocModel
-
                 doc_row = await session.execute(
                     sa_select(DocModel.id).where(DocModel.doc_id == doc_id)
                 )
@@ -198,7 +187,7 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
                 await _save_log_fn(
                     db,
                     self.request.id,
-                    doc_id,
+                    doc_internal_id or 0,
                     DocumentTaskStageEnum.STRATEGY_ROUTE.value,
                     DocumentTaskEventTypeEnum.RECOMMEND_STRATEGY.value,
                     DocumentLogLevelEnum.INFO.value,
