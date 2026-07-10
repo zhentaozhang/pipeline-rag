@@ -3,26 +3,57 @@ MySQL 降级图查询引擎
 实现文档结构树的 SQL 查询逻辑，提供和 Neo4j 相同的 API，作为系统的高可用底线。
 """
 
-import re
-
 import structlog
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.common.text import normalize_entity_name
 from app.db.models.document import DocumentStructureNode
-from app.db.session import _session_factory as async_session_maker
 from app.rag.graph.models import GraphItem, GraphQueryResult, GraphSection
 
 logger = structlog.get_logger(__name__)
 
 
-def _normalize(text: str | None) -> str:
-    if not text:
-        return ""
-    return re.sub(r"[\s>`*#_\-]+", "", text).lower()
+def _get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """取图数据库服务使用的 MySQL session factory，未初始化时给出明确错误。"""
+    from app.db.session import get_session_factory
+
+    factory = get_session_factory()
+    if factory is None:
+        raise RuntimeError("MySQL session factory not initialized")
+    return factory
+
+
+# 与 app/rag/graph/*_graph_service.py 共用同一份归一化实现
+_normalize = normalize_entity_name
 
 
 def _safe_text(text: str | None) -> str:
     return text.strip() if text else ""
+
+
+def _doc_filter(doc_id: str | int):
+    """同时匹配内部整数 document_id 与外部 UUID doc_id（单次查询内联子查询，避免额外交互）"""
+    from sqlalchemy import or_, select
+
+    from app.common.utils import safe_int
+    from app.db.models.document import Document
+
+    val = safe_int(doc_id, default=None)
+    doc_str = str(doc_id).strip()
+    if val is not None and val > 0:
+        return or_(
+            DocumentStructureNode.document_id == val,
+            DocumentStructureNode.document_id.in_(
+                select(Document.id).where(Document.doc_id == doc_str)
+            ),
+        )
+    return or_(
+        DocumentStructureNode.document_id == doc_id,
+        DocumentStructureNode.document_id.in_(
+            select(Document.id).where(Document.doc_id == doc_str)
+        ),
+    )
 
 
 class MysqlGraphService:
@@ -63,13 +94,26 @@ class MysqlGraphService:
             item_index=node.item_index,
         )
 
+    async def is_graph_available(self, doc_id: str) -> bool:
+        """该文档在 MySQL 结构表里是否有节点。
+
+        语义与 Neo4j 版对齐（"这份文档有没有结构图可查"），不表示 Neo4j 是否在线——
+        降级判定由 CompositeGraphService._delegate 负责。
+        """
+        async with _get_session_factory()() as db:
+            stmt = select(DocumentStructureNode.id).where(
+                _doc_filter(doc_id),
+                DocumentStructureNode.node_type.in_([1, 2]),
+            )
+            return (await db.execute(stmt.limit(1))).scalar_one_or_none() is not None
+
     async def get_document_tree(self, doc_id: str) -> GraphQueryResult | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
-                    DocumentStructureNode.document_id == doc_id,
-                    DocumentStructureNode.node_type == 2,
+                    _doc_filter(doc_id),
+                    DocumentStructureNode.node_type.in_([1, 2]),
                 )
                 .order_by(DocumentStructureNode.node_no)
             )
@@ -82,22 +126,22 @@ class MysqlGraphService:
             )
 
     async def find_section_by_id(self, doc_id: str, section_node_id: str) -> GraphSection | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = select(DocumentStructureNode).where(
                 DocumentStructureNode.id == int(section_node_id),
-                DocumentStructureNode.document_id == doc_id,
+                _doc_filter(doc_id),
             )
             res = await db.execute(stmt)
             node = res.scalar_one_or_none()
             return self._to_section(node) if node else None
 
     async def find_section_by_code(self, doc_id: str, node_code: str) -> GraphSection | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
                     DocumentStructureNode.node_code == node_code.strip(),
-                    DocumentStructureNode.document_id == doc_id,
+                    _doc_filter(doc_id),
                 )
                 .limit(1)
             )
@@ -106,8 +150,8 @@ class MysqlGraphService:
             return self._to_section(node) if node else None
 
     async def find_section_by_title(self, doc_id: str, title: str) -> GraphSection | None:
-        async with async_session_maker() as db:
-            stmt = select(DocumentStructureNode).where(DocumentStructureNode.document_id == doc_id)
+        async with _get_session_factory()() as db:
+            stmt = select(DocumentStructureNode).where(_doc_filter(doc_id))
             res = await db.execute(stmt)
             nodes = res.scalars().all()
 
@@ -124,12 +168,12 @@ class MysqlGraphService:
     async def find_section_by_canonical_path(
         self, doc_id: str, canonical_path: str
     ) -> GraphSection | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
                     DocumentStructureNode.canonical_path == canonical_path.strip(),
-                    DocumentStructureNode.document_id == doc_id,
+                    _doc_filter(doc_id),
                 )
                 .limit(1)
             )
@@ -141,8 +185,8 @@ class MysqlGraphService:
         normalized_topic = _normalize(topic)
         normalized_facet = _normalize(facet)
 
-        async with async_session_maker() as db:
-            stmt = select(DocumentStructureNode).where(DocumentStructureNode.document_id == doc_id)
+        async with _get_session_factory()() as db:
+            stmt = select(DocumentStructureNode).where(_doc_filter(doc_id))
             res = await db.execute(stmt)
             nodes = res.scalars().all()
 
@@ -177,12 +221,12 @@ class MysqlGraphService:
             return best_section if best_score > 0 else None
 
     async def list_sections(self, doc_id: str) -> list[GraphSection]:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
-                    DocumentStructureNode.document_id == doc_id,
-                    DocumentStructureNode.node_type == 2,
+                    _doc_filter(doc_id),
+                    DocumentStructureNode.node_type.in_([1, 2]),
                 )
                 .order_by(DocumentStructureNode.node_no)
             )
@@ -191,13 +235,13 @@ class MysqlGraphService:
             return [self._to_section(n) for n in nodes]
 
     async def list_children(self, doc_id: str, section_node_id: str) -> list[GraphSection]:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
                     DocumentStructureNode.parent_node_id == int(section_node_id),
-                    DocumentStructureNode.document_id == doc_id,
-                    DocumentStructureNode.node_type == 2,
+                    _doc_filter(doc_id),
+                    DocumentStructureNode.node_type.in_([1, 2]),
                 )
                 .order_by(DocumentStructureNode.node_no)
             )
@@ -206,7 +250,7 @@ class MysqlGraphService:
             return [self._to_section(n) for n in nodes]
 
     async def parent_section(self, doc_id: str, section_node_id: str) -> GraphSection | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt1 = select(DocumentStructureNode.parent_node_id).where(
                 DocumentStructureNode.id == int(section_node_id)
             )
@@ -221,7 +265,7 @@ class MysqlGraphService:
             return self._to_section(parent_node) if parent_node else None
 
     async def previous_sibling(self, doc_id: str, section_node_id: str) -> GraphSection | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt1 = select(DocumentStructureNode.prev_sibling_node_id).where(
                 DocumentStructureNode.id == int(section_node_id)
             )
@@ -236,7 +280,7 @@ class MysqlGraphService:
             return self._to_section(node) if node else None
 
     async def next_sibling(self, doc_id: str, section_node_id: str) -> GraphSection | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt1 = select(DocumentStructureNode.next_sibling_node_id).where(
                 DocumentStructureNode.id == int(section_node_id)
             )
@@ -253,13 +297,13 @@ class MysqlGraphService:
     async def find_item_by_index(
         self, doc_id: str, section_node_id: str, item_index: int
     ) -> GraphItem | None:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
                     DocumentStructureNode.parent_node_id == int(section_node_id),
-                    DocumentStructureNode.document_id == doc_id,
-                    DocumentStructureNode.node_type.in_([3, 4]),
+                    _doc_filter(doc_id),
+                    DocumentStructureNode.node_type.in_([2, 3, 4]),
                     DocumentStructureNode.item_index == item_index,
                 )
                 .order_by(DocumentStructureNode.node_no)
@@ -270,13 +314,13 @@ class MysqlGraphService:
             return self._to_item(node) if node else None
 
     async def list_items(self, doc_id: str, section_node_id: str) -> list[GraphItem]:
-        async with async_session_maker() as db:
+        async with _get_session_factory()() as db:
             stmt = (
                 select(DocumentStructureNode)
                 .where(
                     DocumentStructureNode.parent_node_id == int(section_node_id),
-                    DocumentStructureNode.document_id == doc_id,
-                    DocumentStructureNode.node_type.in_([3, 4]),
+                    _doc_filter(doc_id),
+                    DocumentStructureNode.node_type.in_([2, 3, 4]),
                 )
                 .order_by(DocumentStructureNode.node_no)
             )
