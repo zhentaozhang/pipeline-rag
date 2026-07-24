@@ -11,9 +11,9 @@ from typing import Any
 
 import structlog
 
-from app.chat.schema import DocumentNavigationDecision, ItemAnchor, StructureAnchor
-from app.common.text_utils import first_non_blank, normalize_step_numeral, safe_text
+from app.common.text import first_non_blank, normalize_step_numeral, safe_text
 from app.common.utils import safe_int
+from app.contracts import DocumentNavigationDecision, ItemAnchor, StructureAnchor
 
 logger = structlog.get_logger(__name__)
 
@@ -134,8 +134,7 @@ async def analyze(
     original_question: str,
     rewrite_result: Any = None,
 ) -> DocumentNavigationDecision | None:
-    """
-    文档路由分析入口。
+    """文档路由分析入口。
 
     Args:
         doc_id: 目标文档 ID
@@ -144,6 +143,7 @@ async def analyze(
 
     Returns:
         DocumentNavigationDecision | None
+
     """
     # ── 1. 提取 rewrittenQuestion ────────────────────────────────────────────
     rewrote = None
@@ -287,7 +287,7 @@ def _build_decision(
     soft_section_hints = [section_display] if section_display else []
 
     logger.info(
-        "文档问答路由完成",
+        "document qa route resolved",
         mode=execution_mode,
         action=action,
         section=section_display,
@@ -360,9 +360,8 @@ async def _resolve_by_navigation_index(doc_id: str, query: str) -> dict | None:
 def _normalize_sub_questions(rewrite_result: Any, fallback_question: str) -> list[str]:
     """归一化子问题：去空、去重、回退到 fallback。"""
     sub_questions = None
-    if rewrite_result is not None:
-        if hasattr(rewrite_result, "sub_questions"):
-            sub_questions = rewrite_result.sub_questions
+    if rewrite_result is not None and hasattr(rewrite_result, "sub_questions"):
+        sub_questions = rewrite_result.sub_questions
     if not sub_questions:
         return [fallback_question]
     result = []
@@ -382,6 +381,64 @@ def _normalize_sub_questions(rewrite_result: Any, fallback_question: str) -> lis
 
 def _asks_adjacency(question: str) -> bool:
     return any(h in question for h in _ADJACENCY_HINTS)
+
+
+def has_navigation_intent(question: str) -> bool:
+    """P0-3: 导航意图快速预筛——命中任一导航特征即认为可能涉及文档内导航。
+
+    用于 stage 层零成本跳过：绝大多数查询不涉及导航，无需执行完整 analyze（正则全量）。
+    """
+    normalized = safe_text(question)
+    if not normalized:
+        return False
+    return (
+        _asks_adjacency(normalized)
+        or _asks_outline(normalized)
+        or _asks_item_lookup(normalized)
+        or _looks_analytic_question(normalized)
+        or _mentions_structure(normalized)
+        # 步骤/条目序号（如“第 2 步”“第 3 条”）——_asks_item_lookup 只覆盖中文量词形式
+        or bool(_STEP_REFERENCE_PATTERN.search(normalized))
+        or bool(_ORDINAL_REFERENCE_PATTERN.search(normalized))
+    )
+
+
+# 导航意图的 JEV 问题定义：request preflight 与单点判定共用。
+NAV_INTENT_QUESTION: dict[str, Any] = {
+    "type": "noul",
+    "instructions": (
+        "该问题是否涉及文档内结构导航意图（例如询问章节位置、上一节/下一节、"
+        "大纲目录、具体某条款或步骤顺序，或需要在文档结构中定位某部分）。"
+    ),
+}
+
+
+def parse_nav_intent_answers(answers: dict[str, Any]) -> bool | None:
+    """缺失/结构不符返回 None（未知），由调用方决定是否回落。"""
+    res = answers.get("has_nav_intent")
+    if not isinstance(res, dict) or "noul" not in res:
+        return None
+    try:
+        return bool(float(res["noul"]) >= 0.65)
+    except (TypeError, ValueError):
+        return None
+
+
+async def has_navigation_intent_async(question: str) -> bool:
+    """导航意图判定（结合正则快路径 + JEV System 1 Noul 语义兜底）"""
+    if has_navigation_intent(question):
+        return True
+
+    from app.infra.jev_client import jev_decide
+
+    result = await jev_decide(
+        "navigation_intent_enabled",
+        state=question,
+        questions={"has_nav_intent": NAV_INTENT_QUESTION},
+        parse=parse_nav_intent_answers,
+        log_context="JEV navigation intent check",
+    )
+    return bool(result)
 
 
 def _asks_outline(question: str) -> bool:
@@ -445,23 +502,11 @@ def _build_query_hints(
             t = seg.strip()
             if len(t) >= 2:
                 add_hint(t)
-    if section is not None:
-        if isinstance(section, dict):
-            add_hint(section.get("title", ""))
-            add_hint(section.get("code", ""))
+    if section is not None and isinstance(section, dict):
+        add_hint(section.get("title", ""))
+        add_hint(section.get("code", ""))
     if item_index is not None:
         add_hint(f"第{item_index}步")
         add_hint(f"第{item_index}项")
 
     return hints[:10]
-
-
-def _detect_facet(question: str) -> str:
-    """检测问题面向（章节位置/章节/步骤/分析）。"""
-    if _asks_adjacency(question):
-        return "章节位置"
-    if _asks_outline(question):
-        return "章节"
-    if _asks_item_lookup(question):
-        return "步骤"
-    return ""
