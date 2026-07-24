@@ -8,6 +8,7 @@ from typing import Any
 class SSEEventType:
     THINKING = "thinking"
     TEXT = "text"
+    # 历史别名（deprecated，勿用于新代码；与 TEXT 同值，仅兼容旧消费方）
     MESSAGE = "text"
     REFERENCE = "reference"
     RECOMMENDATION = "recommend"
@@ -15,9 +16,10 @@ class SSEEventType:
     STATUS = "status"
     DONE = "done"
 
-    # ── 回答质量审核 ─────────────────────────────────────────────────
+    # ── 回答质量审核与安全清除 ──────────────────────────────────────
     REVIEW = "review"
     REVIEW_RESULT = "review_result"
+    CLEAR_ANSWER = "clear_answer"
 
 
 def sse_event(
