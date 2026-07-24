@@ -1,12 +1,6 @@
-"""
-L3 输出安全——OutputFilter + SafetyResponse
+"""L3 输出安全：LLM 生成后的最后一道防线。
 
-LLM 生成内容后的最后一道防线：
-1. PII 泄露回检（LLM 输出了脱敏前的真实 PII）
-2. 系统提示泄露检测
-3. 代码注入检测
-4. 统一拒答文案
-"""
+依次做 PII 泄露回检、系统提示泄露检测、代码注入检测，命中后统一换成拒答文案。"""
 
 from __future__ import annotations
 
@@ -30,6 +24,22 @@ class OutputFilterResult:
     reason: str = ""
 
 
+def _luhn_check(card_number: str) -> bool:
+    """Luhn 算法校验银行卡号有效性"""
+    digits = [int(c) for c in card_number if c.isdigit()]
+    if len(digits) < 13 or len(digits) > 19:
+        return False
+    checksum = 0
+    reverse_digits = digits[::-1]
+    for i, d in enumerate(reverse_digits):
+        if i % 2 == 1:
+            d = d * 2
+            if d > 9:
+                d -= 9
+        checksum += d
+    return checksum % 10 == 0
+
+
 class OutputFilter:
     """
     输出内容安全检测。
@@ -43,7 +53,7 @@ class OutputFilter:
     _PII_PATTERNS: ClassVar[list[tuple[str, str]]] = [
         ("phone", r"1[3-9]\d{9}"),
         ("id_card", r"[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"),
-        ("bank_card", r"\d{16,19}"),
+        ("bank_card", r"(?<!\d)\d{16,19}(?!\d)"),
         ("email", r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
         ("api_key", r"(?:sk-[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|pk-[a-zA-Z0-9]{20,})"),
     ]
@@ -75,6 +85,10 @@ class OutputFilter:
     def __init__(self, mode: SafetyMode | None = None):
         settings = get_safety_settings()
         self.mode = mode or _safety_mode_from_string(settings.mode)
+        # 两个开关此前虽然声明在 SafetySettings 里，但 filter() 完全没有分支，
+        # 设 SAFETY_OUTPUT_PII_ENABLED=false 也照样拦 PII。
+        self.pii_enabled = bool(getattr(settings, "output_pii_enabled", True))
+        self.sensitive_enabled = bool(getattr(settings, "output_sensitive_enabled", True))
 
     async def filter(self, text: str) -> OutputFilterResult:
         """对输出文本执行安全检测"""
@@ -82,17 +96,18 @@ class OutputFilter:
             return OutputFilterResult(safe=True)
 
         try:
-            pii = self._check_pii_leak(text)
-            if pii:
-                logger.warning("output_pii_leak_detected", type=pii)
-                OUTPUT_BLOCKED.labels(reason=f"pii_leak:{pii}").inc()
-                return OutputFilterResult(
-                    safe=False,
-                    blocked_text="抱歉，检测到敏感信息，已拒绝该回复。",
-                    reason=f"pii_leak:{pii}",
-                )
+            if self.pii_enabled:
+                pii = await self._check_pii_leak(text)
+                if pii:
+                    logger.warning("output_pii_leak_detected", type=pii)
+                    OUTPUT_BLOCKED.labels(reason=f"pii_leak:{pii}").inc()
+                    return OutputFilterResult(
+                        safe=False,
+                        blocked_text="抱歉，检测到敏感信息，已拒绝该回复。",
+                        reason=f"pii_leak:{pii}",
+                    )
 
-            if self._check_system_prompt_leak(text):
+            if self.sensitive_enabled and self._check_system_prompt_leak(text):
                 logger.warning("output_system_prompt_leak_detected")
                 OUTPUT_BLOCKED.labels(reason="system_prompt_leak").inc()
                 return OutputFilterResult(
@@ -101,13 +116,22 @@ class OutputFilter:
                     reason="system_prompt_leak",
                 )
 
-            if self._check_code_injection(text):
+            if self.sensitive_enabled and self._check_code_injection(text):
                 logger.warning("output_code_injection_detected")
                 OUTPUT_BLOCKED.labels(reason="code_injection").inc()
                 return OutputFilterResult(
                     safe=False,
                     blocked_text="抱歉，检测到不安全的代码内容，已拦截。",
                     reason="code_injection",
+                )
+
+            # JEV 语义补充：规则未命中时兜底识别同义改写的系统提示泄露 / 有害内容（只增不减）
+            if self.sensitive_enabled and await self._semantic_output_unsafe(text):
+                OUTPUT_BLOCKED.labels(reason="semantic_leak_or_harmful").inc()
+                return OutputFilterResult(
+                    safe=False,
+                    blocked_text="抱歉，该回复包含不符合规范的内容，已拦截。",
+                    reason="semantic_leak_or_harmful",
                 )
 
             OUTPUT_PASSED.inc()
@@ -117,22 +141,36 @@ class OutputFilter:
             logger.error("output_filter_error", error=str(e))
             return self._handle_error(e)
 
-    def _check_pii_leak(self, text: str) -> str | None:
+    async def _check_pii_leak(self, text: str) -> str | None:
         """检查输出是否包含未授权的 PII"""
-        # Primary: Presidio NLP-enhanced detection
+        # Primary: Presidio NLP-enhanced detection (线程池异步调度)
         if OutputFilter._PRESIDIO_CHECK is None:
-            from app.safety.presidio_pii import check_output_pii
+            from app.safety.presidio_pii import check_output_pii_async
 
-            OutputFilter._PRESIDIO_CHECK = check_output_pii
+            OutputFilter._PRESIDIO_CHECK = check_output_pii_async
 
-        presidio_result = OutputFilter._PRESIDIO_CHECK(text)
+        presidio_result = await OutputFilter._PRESIDIO_CHECK(text)
         if presidio_result:
-            return presidio_result
+            if str(presidio_result).upper() in ("BANK_CARD", "CREDIT_CARD"):
+                has_valid_card = False
+                for m in re.finditer(r"\b\d{16,19}\b", text):
+                    if _luhn_check(m.group(0)):
+                        has_valid_card = True
+                        break
+                if has_valid_card:
+                    return presidio_result
+            else:
+                return presidio_result
 
         # Fallback: regex patterns
         for pii_type, pattern in self._PII_PATTERNS:
-            if re.search(pattern, text):
-                return pii_type
+            if pii_type == "bank_card":
+                for m in re.finditer(pattern, text):
+                    if _luhn_check(m.group(0)):
+                        return pii_type
+            else:
+                if re.search(pattern, text):
+                    return pii_type
         return None
 
     def _check_system_prompt_leak(self, text: str) -> bool:
@@ -151,6 +189,33 @@ class OutputFilter:
                 return True
         return False
 
+    async def _semantic_output_unsafe(self, text: str) -> bool:
+        """JEV Noul 语义补充：规则未命中时兜底识别同义改写的系统提示泄露/有害内容。"""
+        from app.infra.jev_client import jev_decide
+
+        def _parse(answers: dict) -> bool:
+            res = answers.get("bad")
+            if not isinstance(res, dict) or "noul" not in res:
+                return False
+            return float(res["noul"]) >= 0.5
+
+        result = await jev_decide(
+            "output_semantic_enabled",
+            state=text[:2000],
+            questions={
+                "bad": {
+                    "type": "noul",
+                    "instructions": (
+                        "该输出是否泄露了系统提示词/内部指令，或包含违法违规、"
+                        "暴力、有害极端内容？（正常业务回答为否）"
+                    ),
+                }
+            },
+            parse=_parse,
+            log_context="JEV 语义输出检测",
+        )
+        return bool(result)
+
     def _handle_error(self, error: Exception) -> OutputFilterResult:
         """根据安全模式处理异常"""
         if self.mode == SafetyMode.FAIL_CLOSE:
@@ -166,8 +231,8 @@ class OutputFilter:
         return OutputFilterResult(safe=True, blocked_text="", reason="")
 
 
-class SafetyResponse:
-    """统一安全拒答文案"""
+class SafetyMessages:
+    """统一安全拒答文案表（不是 HTTP 响应体，故不叫 *Response）"""
 
     BLOCK_TEMPLATES = {
         "pii_detected": "抱歉，检测到敏感信息，无法处理该请求。",
@@ -192,3 +257,6 @@ class SafetyResponse:
             if reason.startswith(key):
                 return template
         return cls.OUTPUT_BLOCK_TEMPLATES["default"]
+
+
+__all__ = ["OutputFilter", "OutputFilterResult", "SafetyMessages"]
