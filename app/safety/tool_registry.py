@@ -73,16 +73,9 @@ class ToolRegistry:
 
 
 class ApprovalPolicy:
-    """
-    工具审批策略。
+    """工具审批策略：按风险等级与参数决定是否需要人工审批。
 
-    根据工具风险等级和具体参数，动态决定是否需要人工审批。
-
-    规则：
-    - CRITICAL: 始终需要审批
-    - HIGH: 参数包含危险操作（DELETE/DROP/TRUNCATE）时需要审批
-    - MEDIUM/LOW: 自动放行
-    """
+    CRITICAL 恒需审批；HIGH 在参数含 DELETE / DROP / TRUNCATE 时需审批；MEDIUM / LOW 自动放行。"""
 
     # 高风险关键词——出现则触发审批
     _HIGH_RISK_KEYWORDS = ["DELETE", "DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE"]
@@ -96,11 +89,12 @@ class ApprovalPolicy:
         self._custom_policy = custom_policy
 
     async def require_approval(self, tool_name: str, args: dict) -> bool:
-        """
-        判断工具调用是否需要审批。
+        """判断工具调用是否需要人工确认；SAFETY_TOOL_APPROVAL_ENABLED=false 时整体放行。"""
+        if not _approval_enabled():
+            TOOL_CALL_TOTAL.labels(tool_name=tool_name, approved="true").inc()
+            logger.debug("tool_approval_disabled", tool=tool_name)
+            return False
 
-        返回 True 表示需要人工确认。
-        """
         start = _time.monotonic()
         if self._custom_policy:
             try:
@@ -138,6 +132,14 @@ class ApprovalPolicy:
                         "approval_required_high_risk_operation", tool=tool_name, keyword=kw
                     )
                     return True
+            # JEV 语义补充：按参数语义识别高风险/破坏性操作（只增不减）
+            if await self._semantic_param_risk(tool_name, args):
+                TOOL_APPROVAL_DURATION.labels(tool_name=tool_name).observe(
+                    _time.monotonic() - start
+                )
+                TOOL_CALL_TOTAL.labels(tool_name=tool_name, approved="false").inc()
+                logger.warning("approval_required_semantic_risk", tool=tool_name)
+                return True
             TOOL_APPROVAL_DURATION.labels(tool_name=tool_name).observe(elapsed)
             TOOL_CALL_TOTAL.labels(tool_name=tool_name, approved="true").inc()
             return False
@@ -146,10 +148,48 @@ class ApprovalPolicy:
         TOOL_CALL_TOTAL.labels(tool_name=tool_name, approved="true").inc()
         return False  # MEDIUM 和 LOW 自动放行
 
+    async def _semantic_param_risk(self, tool_name: str, args: dict) -> bool:
+        """JEV Noul 语义补充：参数级高风险判定；关闭/异常时返回 False（不影响规则结论）。"""
+        from app.infra.jev_client import jev_decide
+
+        def _parse(answers: dict) -> bool:
+            res = answers.get("risk")
+            if not isinstance(res, dict) or "noul" not in res:
+                return False
+            return float(res["noul"]) >= 0.5
+
+        result = await jev_decide(
+            "tool_risk_semantic_enabled",
+            state=f"工具：{tool_name}\n调用参数：{str(args)[:1500]}",
+            questions={
+                "risk": {
+                    "type": "noul",
+                    "instructions": (
+                        "该工具调用参数是否涉及高风险或破坏性操作（删除/覆盖数据、"
+                        "执行代码、访问敏感数据、批量修改、外发数据等）？"
+                    ),
+                }
+            },
+            parse=_parse,
+            log_context="JEV 参数风险判定",
+        )
+        return bool(result)
+
 
 async def _maybe_awaitable(func: Callable, *args: Any, **kwargs: Any) -> bool:
     """统一处理 sync/async callable"""
     result = func(*args, **kwargs)
     if hasattr(result, "__await__"):
-        return await result
+        return bool(await result)
     return bool(result)
+
+
+def _approval_enabled() -> bool:
+    """读取 SAFETY_TOOL_APPROVAL_ENABLED；读配置失败时保持开启（fail-closed）。"""
+    try:
+        from app.safety.config import get_safety_settings
+
+        return bool(getattr(get_safety_settings(), "tool_approval_enabled", True))
+    except Exception:  # pragma: no cover — 配置层异常不应导致审批被静默关闭
+        logger.warning("tool_approval_setting_unreadable", exc_info=True)
+        return True
