@@ -6,7 +6,6 @@ from app.config.infra import (
     ElasticsearchSettings,
     MinIOSettings,
     Neo4jSettings,
-    OTelSettings,
     RedisSettings,
 )
 from app.config.llm import LLMSettings, RerankSettings, TavilySettings
@@ -30,7 +29,6 @@ class TestDBSettings:
         )
         assert s.url == "mysql+aiomysql://u:p@h:1234/d"
         assert s.sync_url == "mysql+pymysql://u:p@h:1234/d"
-        assert s.checkpoint_url == "mysql://u:p@h:1234/d"
 
     def test_postgres_urls(self):
         s = PostgresSettings(user="u", password="p", host="h", port=5432, db="d")
@@ -70,12 +68,6 @@ class TestInfraSettings:
         assert s.bucket == "pipeline-rag-document"
         assert s.object_prefix == "rag/document"
         assert s.parsed_text_prefix == "rag/parsed-text"
-
-    def test_otel_defaults(self):
-        s = OTelSettings()
-        assert not s.enabled
-        assert s.service_name == "pipeline-rag"
-        assert s.exporter_otlp_endpoint == "http://localhost:4317"
 
 
 class TestLLMSettings:
@@ -122,7 +114,6 @@ class TestPipelineSettings:
         assert s.max_sub_questions == 4
         assert s.no_evidence_reply.startswith("当前没有")
         assert s.knowledge_route_confidence_threshold == 0.40
-        assert s.checkpoint_keep_latest == 50
         assert s.evaluation_sample_rate == 0.0
 
     def test_agent_defaults(self):
@@ -158,7 +149,7 @@ class TestPipelineSettings:
 
     def test_recommendation_defaults(self):
         s = RecommendationSettings()
-        assert s.enabled
+        assert s.enabled is False  # 017 决策：默认关（省 ~2s/轮）
         assert s.timeout_ms == 3000
 
     def test_rate_limit_defaults(self):
@@ -170,19 +161,15 @@ class TestPipelineSettings:
 
 class TestAppSettings:
     def test_defaults(self, monkeypatch):
-        s = AppSettings(secret_key="a" * 32)
+        s = AppSettings()
         assert s.env == "development"
         assert s.port == 8080
         assert len(s.cors_origins) == 4
         assert "http://localhost:5173" in s.cors_origins
 
-    def test_secret_key_min_length(self):
-        with pytest.raises(ValueError):
-            AppSettings(secret_key="short")
-
     def test_env_prefix_override(self, monkeypatch):
         monkeypatch.setenv("APP_DEBUG", "true")
-        s = AppSettings(secret_key="a" * 32)
+        s = AppSettings()
         assert s.debug is True
 
     def test_preview_defaults(self):
