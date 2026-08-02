@@ -9,10 +9,11 @@
 
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Any
 
-from app.chat.memory import MemoryContext
-from app.chat.schema import AnswerHistoryContext, DocumentNavigationDecision, HistoryPlanningContext
+from app.chat.history import MemoryContext
 from app.common.enums import ChatQueryMode, ExecutionMode
+from app.contracts import AnswerHistoryContext, DocumentNavigationDecision, HistoryPlanningContext
 
 
 @dataclass
@@ -24,11 +25,21 @@ class PrepareContext:
     conversation_id: str
     memory_ctx: MemoryContext
     chat_mode: ChatQueryMode
+    original_question: str = ""
     tenant_id: str = "default"
     exchange_id: int = 0
-    tenant_id: str = "default"
+
+    # ── 原始文档指定（PrepareRequest 直传）──────────────────────────
+    original_doc_ids: list[str] | None = None
+    original_selected_document_id: str | None = None
+    original_selected_document_name: str | None = None
+    original_selected_task_id: str | None = None
+
+    # ── 请求级 JEV 预判（GuardrailStage 填充）──────────────────────
+    preflight: Any | None = None
 
     # ── 时间感知（TimeSensitivityStage 填充）────────────────────────
+    enriched_question: str = ""
     current_date: date = field(default_factory=date.today)
     current_date_text: str = ""
     requires_current_date_anchoring: bool = False
@@ -43,6 +54,7 @@ class PrepareContext:
     # ── 改写结果（QueryRewriteStage 填充）───────────────────────────
     rewritten_question: str = ""
     rewrite_sub_questions: list[str] = field(default_factory=list)
+    keywords: list[str] = field(default_factory=list)
 
     # ── 路由结果（KnowledgeRoutingStage 填充）───────────────────────
     routed_document_id: str | None = None

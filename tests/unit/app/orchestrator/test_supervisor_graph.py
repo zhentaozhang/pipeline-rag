@@ -1,7 +1,7 @@
 """C2 TDD：supervisor 图（decompose→validate→review 循环）。"""
 
-from app.chat.schema import ExecutionPlan
 from app.common.enums import ExecutionMode
+from app.contracts import ExecutionPlan
 
 
 def _plan() -> ExecutionPlan:
@@ -66,7 +66,7 @@ async def test_decompose_node_returns_none_when_llm_declines(fake_llm):
 
 
 async def test_validate_node_rejects_bad_deps():
-    from app.chat.schema import SubPlan
+    from app.contracts import SubPlan
     from app.orchestrator.supervisor_graph import SupervisorState, validate_node
 
     state: SupervisorState = {
@@ -82,7 +82,7 @@ async def test_validate_node_rejects_bad_deps():
 
 
 async def test_validate_node_accepts_valid_plans():
-    from app.chat.schema import SubPlan
+    from app.contracts import SubPlan
     from app.orchestrator.supervisor_graph import SupervisorState, validate_node
 
     sub_plans = [
@@ -103,7 +103,7 @@ async def test_validate_node_rejects_empty_sub_plans():
 
 
 async def test_review_node_approved(fake_llm):
-    from app.chat.schema import SubPlan
+    from app.contracts import SubPlan
     from app.orchestrator.supervisor_graph import SupervisorState, review_node
 
     fake_llm.queue_json({"approved": True, "feedback": ""})
@@ -121,7 +121,7 @@ async def test_review_node_approved(fake_llm):
 
 
 async def test_review_node_rejected(fake_llm):
-    from app.chat.schema import SubPlan
+    from app.contracts import SubPlan
     from app.orchestrator.supervisor_graph import SupervisorState, review_node
 
     fake_llm.queue_json({"approved": False, "feedback": "子问题重复"})
@@ -140,7 +140,7 @@ async def test_review_node_rejected(fake_llm):
 
 
 async def test_review_node_falls_back_approved_on_llm_error(fake_llm):
-    from app.chat.schema import SubPlan
+    from app.contracts import SubPlan
     from app.orchestrator.supervisor_graph import SupervisorState, review_node
 
     state: SupervisorState = {
@@ -153,7 +153,8 @@ async def test_review_node_falls_back_approved_on_llm_error(fake_llm):
         "review_status": "approved",
     }
     result = await review_node(state)
-    assert result["review_status"] == "approved"
+    assert result["review_status"] == "degraded"
+    assert "降级通过" in result["feedback"]
 
 
 async def test_graph_end_to_end_approved(fake_llm):
@@ -247,3 +248,31 @@ async def test_graph_review_exhausted_falls_back(fake_llm):
     )
     assert result["review_status"] == "rejected"
     assert result["review_retries"] == 3
+
+
+async def test_decompose_node_uses_rewritten_question(fake_llm):
+    """消解改写后的问题优先作为 decompose 的输入。"""
+    from app.orchestrator.supervisor_graph import SupervisorState, decompose_node
+
+    fake_llm.queue_json(
+        {
+            "decompose": True,
+            "reasoning": "ok",
+            "sub_plans": [
+                {"id": "1", "mode": "RETRIEVAL", "question": "子问题1", "depends_on": []},
+                {"id": "2", "mode": "RETRIEVAL", "question": "子问题2", "depends_on": []},
+            ],
+        }
+    )
+
+    plan = ExecutionPlan(
+        mode=ExecutionMode.RETRIEVAL,
+        original_question="它的核心功能是什么？",
+        rewritten_question="FastMCP 的核心功能是什么？",
+    )
+    state: SupervisorState = {"plan": plan, "feedback": ""}
+    await decompose_node(state)
+    assert len(fake_llm.calls) == 1
+    prompt = fake_llm.calls[0]["kwargs"]["messages"][1]["content"]
+    assert "FastMCP 的核心功能是什么？" in prompt
+    assert "它的核心功能是什么？" not in prompt

@@ -4,10 +4,12 @@ ExecutionPlan 构建工厂
 所有方法收敛为接收 PrepareContext，消除 17 参数散列传递。
 """
 
-from app.chat.schema import ExecutionPlan, SubQuestion
+from typing import Any
+
 from app.common.enums import ChatQueryMode, ExecutionMode
-from app.common.text_utils import safe_text
+from app.common.text import safe_text
 from app.config import get_settings
+from app.contracts import ExecutionPlan, SubQuestion
 from app.orchestrator.context import PrepareContext
 from app.orchestrator.fallback_router import FallbackRouter
 from app.orchestrator.intent_detector import build_document_mode_no_evidence_reply
@@ -25,6 +27,7 @@ class PlanBuilder:
         return dict(
             original_question=ctx.question,
             agent_question=ctx.question,
+            enriched_question=ctx.enriched_question,
             rewritten_question=question,
             rewrite_sub_questions=sub_qs,
             retrieval_question=ret_q,
@@ -46,6 +49,7 @@ class PlanBuilder:
             history_covered_exchange_id=getattr(ctx.memory_ctx, "covered_exchange_id", None),
             history_covered_exchange_count=getattr(ctx.memory_ctx, "covered_exchange_count", None),
             history_compression_count=getattr(ctx.memory_ctx, "compression_count", None),
+            keywords=list(ctx.keywords or []),
         )
 
     @staticmethod
@@ -56,6 +60,22 @@ class PlanBuilder:
             chat_mode=ctx.chat_mode,
             refusal_reply=f"根据企业安全规范，该请求已被拦截：{block_reason}",
             no_evidence_reply=settings.rag.no_evidence_reply,
+            **PlanBuilder.build_common_kwargs(ctx),
+        )
+
+    @staticmethod
+    def build_unavailable_plan(ctx: PrepareContext, reason: str) -> ExecutionPlan:
+        """服务不可用（服务端配置缺失）时的终止计划。
+
+        复用 REFUSAL 执行器直出可读文案，但带独立的思考提示——该场景不是安全事件，
+        不应显示"触发安全护栏拦截"。调用方负责记录 ERROR 日志与降级指标。
+        """
+        return ExecutionPlan(
+            mode=ExecutionMode.REFUSAL,
+            chat_mode=ctx.chat_mode,
+            refusal_reply=reason,
+            refusal_thinking="文档问答能力未启用，已终止本次检索。",
+            no_evidence_reply=get_settings().rag.no_evidence_reply,
             **PlanBuilder.build_common_kwargs(ctx),
         )
 
@@ -81,6 +101,7 @@ class PlanBuilder:
         )
         routed_task_ids = ctx.top_task_ids or ([routed_task_id] if routed_task_id else [])
 
+        effective_sub_qs = ctx.retrieval_sub_questions or [ctx.rewritten_question or ctx.question]
         sub_questions = [
             SubQuestion(
                 index=i,
@@ -89,8 +110,9 @@ class PlanBuilder:
                 tenant_id=ctx.tenant_id,
                 scope_code=None,
                 doc_ids=routed_document_ids,
+                keywords=list(ctx.keywords or []),
             )
-            for i, sq in enumerate(ctx.retrieval_sub_questions)
+            for i, sq in enumerate(effective_sub_qs)
         ]
 
         chat_mode_out = (
@@ -118,6 +140,34 @@ class PlanBuilder:
         )
 
     # ── 澄清相关方法（不需要 PrepareContext，保持原样）───────────
+
+    @staticmethod
+    def build_clarification_plan(
+        ctx: PrepareContext, route_decision: Any, candidate_documents: list
+    ) -> ExecutionPlan:
+        """低置信度路由的澄清计划。
+
+        路由阶段只产出决策，plan 构造统一留在这里——否则 routing 与 FinalPlanBuilding
+        会成为两套并行的 plan 组装逻辑。
+        """
+        settings = get_settings()
+        return ExecutionPlan(
+            mode=ExecutionMode.CLARIFICATION,
+            chat_mode=ChatQueryMode.AUTO_DOCUMENT,
+            retrieval_document_ids=[c.document_id for c in candidate_documents],
+            retrieval_task_ids=[
+                c.last_index_task_id for c in candidate_documents if c.last_index_task_id
+            ],
+            clarification_reply=PlanBuilder.build_clarification_reply(
+                ctx.question, route_decision, candidate_documents
+            ),
+            clarification_options=PlanBuilder.build_clarification_options(candidate_documents),
+            clarification_reason=PlanBuilder.build_clarification_reason(
+                route_decision, candidate_documents
+            ),
+            no_evidence_reply=settings.rag.no_evidence_reply,
+            **PlanBuilder.build_common_kwargs(ctx),
+        )
 
     @staticmethod
     def build_clarification_reply(
