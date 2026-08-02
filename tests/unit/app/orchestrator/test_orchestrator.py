@@ -4,9 +4,11 @@ from decimal import Decimal
 import pytest
 
 import app.orchestrator.orchestrator as orchestrator_module
-from app.chat.memory import MemoryContext
-from app.chat.schema import DocumentNavigationDecision
+from app.chat.history import MemoryContext
+from app.common.background import drain_background
 from app.common.enums import ChatQueryMode
+from app.contracts import DocumentNavigationDecision
+from app.orchestrator.guardrails import GuardrailVerdict
 from app.orchestrator.models import DocumentRouteCandidate, KnowledgeRouteDecision
 
 
@@ -24,10 +26,10 @@ def make_doc(document_id="7", name="部署手册", score="0.9", task_id="t1"):
     )
 
 
-def make_settings():
+def make_settings(rag_enabled=True):
     return types.SimpleNamespace(
         rag=types.SimpleNamespace(
-            enabled=True,
+            enabled=rag_enabled,
             no_evidence_reply="未找到相关文档",
             planning_history_max_chars=2000,
             answer_history_max_chars=1500,
@@ -42,26 +44,26 @@ class FakeGuardrailService:
         self.is_safe = is_safe
         self.reason = reason
 
-    async def evaluate(self, question):
-        return (self.is_safe, self.reason)
-
-
-class FakeClassifier:
-    def __init__(self, intent="knowledge"):
-        self.intent = intent
-
-    async def classify(self, question, memory_ctx):
-        return self.intent
+    async def evaluate(self, question, **kwargs):
+        return GuardrailVerdict(
+            is_safe=self.is_safe,
+            block_reason=self.reason,
+            sanitized_question=question,
+        )
 
 
 class FakeRewriteService:
-    def __init__(self, rewritten=None, sub_questions=None):
+    def __init__(self, rewritten=None, sub_questions=None, intent="knowledge"):
         self.rewritten = rewritten
         self.sub_questions = sub_questions
+        self.intent = intent
 
     async def rewrite(self, **kwargs):
         return types.SimpleNamespace(
-            rewritten=self.rewritten, sub_questions=self.sub_questions
+            rewritten=self.rewritten,
+            sub_questions=self.sub_questions,
+            needs_rewrite=self.rewritten is not None,
+            intent=self.intent,
         )
 
 
@@ -109,7 +111,9 @@ class FakeFallbackRouter:
     candidates = []
 
     @staticmethod
-    async def select_auto_candidates(route_decision, question, rewrite_question):
+    async def select_auto_candidates(
+        route_decision, question, rewrite_question, tenant_id="default"
+    ):
         return FakeFallbackRouter.candidates
 
 
@@ -117,7 +121,6 @@ def install_fakes(
     monkeypatch,
     *,
     guardrail=None,
-    classifier=None,
     rewrite=None,
     route=None,
     nav=None,
@@ -129,10 +132,6 @@ def install_fakes(
         lambda: guardrail if guardrail is not None else FakeGuardrailService(),
     )
     monkeypatch.setattr(
-        "app.orchestrator.stages.intent_classification.IntentClassifier",
-        lambda: classifier if classifier is not None else FakeClassifier(),
-    )
-    monkeypatch.setattr(
         "app.orchestrator.stages.query_rewrite.ChatQueryRewriteService",
         lambda: rewrite if rewrite is not None else FakeRewriteService(rewritten="改写后问题"),
     )
@@ -140,11 +139,15 @@ def install_fakes(
         "app.orchestrator.history_builder.ChatQueryRewriteService",
         lambda: FakeAssembler(),
     )
-    route_svc = route if route is not None else FakeRouteService(
-        KnowledgeRouteDecision(
-            route_status="SUCCESS",
-            confidence=Decimal("0.9"),
-            documents=[make_doc()],
+    route_svc = (
+        route
+        if route is not None
+        else FakeRouteService(
+            KnowledgeRouteDecision(
+                route_status="SUCCESS",
+                confidence=Decimal("0.9"),
+                documents=[make_doc()],
+            )
         )
     )
     monkeypatch.setattr(
@@ -188,9 +191,7 @@ class TestPrepare:
     @pytest.mark.asyncio
     async def test_chat_mode_none_raises(self):
         with pytest.raises(ValueError):
-            await orchestrator_module.prepare(
-                "q", "c1", MemoryContext(), chat_mode=None
-            )
+            await orchestrator_module.prepare("q", "c1", MemoryContext(), chat_mode=None)
 
 
 class TestAutoDocumentFlow:
@@ -207,12 +208,15 @@ class TestAutoDocumentFlow:
         assert plan.sub_questions[0].text == "改写后问题"
         assert plan.sub_questions[0].doc_ids == ["7"]
         assert plan.sub_questions[0].tenant_id == "default"
+        await drain_background()
         assert route_svc.auto_calls and route_svc.auto_calls[0][3] == "改写后问题"
         assert plan.is_time_sensitive is False
 
     @pytest.mark.asyncio
     async def test_intent_open_redirects(self, monkeypatch):
-        install_fakes(monkeypatch, classifier=FakeClassifier(intent="open"))
+        install_fakes(
+            monkeypatch, rewrite=FakeRewriteService(rewritten="改写后问题", intent="open")
+        )
         plan = await orchestrator_module.prepare("聊聊生活", "c1", MemoryContext())
         assert plan.mode.value == "REACT_AGENT"
         assert plan.chat_mode == ChatQueryMode.OPEN_CHAT
@@ -247,14 +251,18 @@ class TestAutoDocumentFlow:
     @pytest.mark.asyncio
     async def test_open_chat_shortcut(self, monkeypatch):
         install_fakes(monkeypatch)
-        plan = await orchestrator_module.prepare("随便聊聊", "c1", MemoryContext(), chat_mode="open_chat")
+        plan = await orchestrator_module.prepare(
+            "随便聊聊", "c1", MemoryContext(), chat_mode="open_chat"
+        )
         assert plan.mode.value == "REACT_AGENT"
         assert plan.chat_mode == ChatQueryMode.OPEN_CHAT
 
     @pytest.mark.asyncio
     async def test_document_mode_shadow_route(self, monkeypatch):
         route_svc = FakeRouteService(
-            KnowledgeRouteDecision(route_status="SUCCESS", confidence=Decimal("0.9"), documents=[make_doc("5")])
+            KnowledgeRouteDecision(
+                route_status="SUCCESS", confidence=Decimal("0.9"), documents=[make_doc("5")]
+            )
         )
         install_fakes(monkeypatch, route=route_svc)
         plan = await orchestrator_module.prepare(
@@ -262,15 +270,19 @@ class TestAutoDocumentFlow:
         )
         assert plan.mode.value == "RETRIEVAL"
         assert plan.selected_document_id == "5"
+        await drain_background()
         assert len(route_svc.shadow_calls) == 1
         assert route_svc.shadow_calls[0][2] == 5
         assert route_svc.auto_calls == []
 
     @pytest.mark.asyncio
-    async def test_document_mode_missing_doc_ids_raises(self, monkeypatch):
+    async def test_document_mode_missing_doc_ids_terminates_gracefully(self, monkeypatch):
         install_fakes(monkeypatch)
-        with pytest.raises(ValueError):
-            await orchestrator_module.prepare("文档里的配置", "c1", MemoryContext(), chat_mode="document")
+        plan = await orchestrator_module.prepare(
+            "文档里的配置", "c1", MemoryContext(), chat_mode="document"
+        )
+        assert plan.mode.value == "REFUSAL"
+        assert "未指定需要查询的文档范围" in (plan.refusal_reply or "")
 
     @pytest.mark.asyncio
     async def test_navigation_mode_flows_through(self, monkeypatch):
@@ -283,3 +295,38 @@ class TestAutoDocumentFlow:
         assert plan.mode.value == "GRAPH_ONLY"
         assert plan.navigation_decision is not None
         assert plan.retrieval_question == "改写后问题"
+
+
+class TestRagDisabled:
+    """回归（审查报告 D2）：RAG 关闭时的分模式行为。
+
+    ValidationStage 原本无 .when() 守卫、且排在 OpenChatShortcutStage 之前，
+    因此 OPEN_CHAT 模式会被"文档问答未启用"拦下，RuntimeError 穿出 prepare()，
+    整轮被标记 FAILED。闲聊不依赖 RAG，必须放行。
+    """
+
+    @pytest.mark.asyncio
+    async def test_open_chat_survives_rag_disabled(self, monkeypatch):
+        install_fakes(monkeypatch, settings=make_settings(rag_enabled=False))
+        plan = await orchestrator_module.prepare(
+            "你好", "c1", MemoryContext(), chat_mode="open_chat"
+        )
+        assert plan.mode.value == "REACT_AGENT"
+        assert plan.chat_mode == ChatQueryMode.OPEN_CHAT
+
+    @pytest.mark.asyncio
+    async def test_auto_document_rag_disabled_terminates_with_plan(self, monkeypatch):
+        """文档模式仍需 RAG，但不该抛异常——改为 TERMINATE 出可读提示计划。"""
+        install_fakes(monkeypatch, settings=make_settings(rag_enabled=False))
+        plan = await orchestrator_module.prepare("部署手册怎么用", "c1", MemoryContext())
+        assert plan.mode.value == "REFUSAL"
+        assert "RAG_ENABLED=false" in (plan.refusal_reply or "")
+        assert plan.refusal_thinking, "能力不可用的思考提示须与安全拦截区分"
+
+    @pytest.mark.asyncio
+    async def test_safety_refusal_keeps_default_thinking(self, monkeypatch):
+        """安全拦截仍走默认思考提示，未被能力不可用场景污染。"""
+        install_fakes(monkeypatch, guardrail=FakeGuardrailService(is_safe=False, reason="越权"))
+        plan = await orchestrator_module.prepare("询问薪资", "c1", MemoryContext())
+        assert plan.mode.value == "REFUSAL"
+        assert plan.refusal_thinking is None
