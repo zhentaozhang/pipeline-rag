@@ -1,3 +1,5 @@
+"""评测指标基类与公共解析、上下文裁剪工具。"""
+
 from __future__ import annotations
 
 import json
@@ -11,13 +13,14 @@ from pydantic import BaseModel, Field
 _MARKDOWN_FENCE = re.compile(r"^```(?:json)?\s*|```$")
 
 
-def parse_json_safe(text: str, default: Any = None) -> dict[str, Any] | list[Any] | None:
-    """Parse JSON from LLM output, stripping markdown fences if present.
+def parse_json_safe(
+    text: str, default: dict[str, Any] | list[Any] | None = None
+) -> dict[str, Any] | list[Any] | None:
+    """从 LLM 输出里抽取 JSON，自动剥离 markdown 围栏与前后废话。
 
-    Handles:
-      - raw JSON: {"key": "value"}
-      - markdown-wrapped: ```json\n{"key": "value"}\n```
-      - extra text before/after: Sure! Here is the data: {"key": "value"}
+    Returns:
+        解析出的 dict/list；未找到候选片段返回 None，候选不是 dict/list 返回 default。
+
     """
     if default is None:
         default = {}
@@ -36,10 +39,34 @@ def parse_json_safe(text: str, default: Any = None) -> dict[str, Any] | list[Any
     for start, end in candidates:
         candidate = text[start:end]
         try:
-            return json.loads(candidate)
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return parsed
         except json.JSONDecodeError:
             continue
-    return default
+        return default
+
+    # 无任何候选片段：显式返回 None
+    return None
+
+
+def compose_bounded_context(contexts: list[str], max_chars: int = 12000) -> str:
+    """按 chunk 完整边界组装上下文，避免文本切断导致的句子残缺与假性幻觉"""
+    selected: list[str] = []
+    current_len = 0
+    for c in contexts:
+        if not c:
+            continue
+        c_str = str(c).strip()
+        if not c_str:
+            continue
+        if selected and (current_len + len(c_str) > max_chars):
+            break
+        selected.append(c_str)
+        current_len += len(c_str)
+    return "\n\n---\n\n".join(selected) if selected else ""
 
 
 class MetricResult(BaseModel):
@@ -47,6 +74,9 @@ class MetricResult(BaseModel):
     value: float
     reason: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # 评测失败标记：裁判异常/超时/解析失败时置 True。此时 value 不具度量意义，
+    # 聚合侧必须将其排除，避免"失败被静默计入 0 分"污染均值。
+    failed: bool = False
 
     def __str__(self) -> str:
         return f"{self.metric_name}={self.value:.4f}"
@@ -62,6 +92,33 @@ class Metric(ABC):
         if not self.name:
             self.name = self.__class__.__name__.lower()
 
+    async def _call_llm(
+        self,
+        *,
+        tracer: Any,
+        name: str,
+        messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> str:
+        """调用评估 LLM 并把该次调用记录为 Langfuse generation（tracer 未启用时静默短路）。"""
+        resp = await self.eval_llm.chat.completions.create(
+            model=self.model, messages=messages, **kwargs
+        )
+        content = resp.choices[0].message.content or ""
+        usage = getattr(resp, "usage", None)
+        from app.observability.llm_observe import record_generation
+
+        record_generation(
+            tracer,
+            name,
+            model=self.model,
+            input=messages,
+            output=content,
+            prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+            completion_tokens=getattr(usage, "completion_tokens", 0) or 0,
+        )
+        return content
+
     @abstractmethod
     async def ascore(
         self,
@@ -69,4 +126,5 @@ class Metric(ABC):
         answer: str,
         contexts: list[str],
         ground_truth: str | None = None,
+        tracer: Any = None,
     ) -> MetricResult: ...
