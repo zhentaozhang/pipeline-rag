@@ -12,11 +12,16 @@ from typing import TypedDict
 
 import structlog
 
-from app.chat.schema import ExecutionPlan, SubPlan
 from app.common.jinja import jinja_env
 from app.common.llm_client import get_chat_client, llm_breaker
 from app.config import get_settings
-from app.orchestrator.supervisor import _build_sub_plans, _validate_sub_plans
+from app.contracts.conversation import ExecutionPlan, SubPlan
+from app.orchestrator.subplan import (
+    build_sub_plans as _build_sub_plans,
+)
+from app.orchestrator.subplan import (
+    validate_sub_plans as _validate_sub_plans,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -35,8 +40,9 @@ async def decompose_node(state: SupervisorState) -> dict:
     settings = get_settings()
     client = get_chat_client()
     template = jinja_env.get_template("supervisor_decompose.j2")
+    effective_question = plan.rewritten_question or plan.original_question or ""
     prompt = template.render(
-        question=plan.original_question,
+        question=effective_question,
         history_summary=plan.history_summary or "",
         feedback=state.get("feedback", ""),
     )
@@ -92,7 +98,8 @@ async def review_node(state: SupervisorState) -> dict:
     settings = get_settings()
     client = get_chat_client()
     template = jinja_env.get_template("supervisor_review.j2")
-    prompt = template.render(question=plan.original_question, sub_plans=sub_plans)
+    effective_question = plan.rewritten_question or plan.original_question or ""
+    prompt = template.render(question=effective_question, sub_plans=sub_plans)
     try:
         async with llm_breaker():
             response = await client.chat.completions.create(
@@ -110,7 +117,13 @@ async def review_node(state: SupervisorState) -> dict:
         result = json.loads(content)
     except Exception:
         logger.exception("sub_plan_review_failed")
-        return {"review_status": "approved"}
+        try:
+            from app.observability.metrics import DEGRADATION_TOTAL
+
+            DEGRADATION_TOTAL.labels(reason="supervisor_review_failed").inc()
+        except Exception:  # 埋点失败不能影响评审降级返回
+            pass
+        return {"review_status": "degraded", "feedback": "评审异常降级通过"}
 
     approved = result.get("approved", True)
     feedback = result.get("feedback", "") or ""
@@ -125,12 +138,12 @@ def _route_after_validate(state: SupervisorState) -> str:
 
 
 def _route_after_review(state: SupervisorState) -> str:
-    """approved → END；rejected 且重试未耗尽 → retry 回 decompose；否则 → END。
+    """approved/degraded → END；rejected 且重试未耗尽 → retry 回 decompose；否则 → END。
 
     与 legacy 语义一致（range(max_review_retries + 1) 次评审）：
     rejected 且 review_retries <= max 时还有重试机会。
     """
-    if state.get("review_status") == "approved":
+    if state.get("review_status") in ("approved", "degraded"):
         return "approved"
     retries_used = state.get("review_retries", 0)
     settings = get_settings()

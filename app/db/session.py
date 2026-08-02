@@ -3,9 +3,12 @@
 提供：AsyncEngine、AsyncSessionLocal、依赖注入 get_db()
 """
 
-import asyncio
+import re as _re
+import time as _time
 from collections.abc import AsyncGenerator
 
+import structlog as _slog
+from prometheus_client import Histogram as _Histogram
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -19,11 +22,14 @@ from app.config import get_settings
 
 settings = get_settings()
 
-# Agent executor 独立连接池（用于 LangGraph AIOMySQLSaver）
-# 和主引擎共享同一数据库但使用独立的 aiomysql.Pool 对象，
-# 因为 AIOMySQLSaver 需要原始 pool 而不是 SQLAlchemy engine。
-_agent_mysql_pool = None
-_agent_pool_lock = asyncio.Lock()
+# 第三轮 #6：慢查询监控（模块级，仅注册一次；init_db 可多次调用）
+_DB_SLOW_QUERY_MS = max(100, settings.mysql.slow_query_ms)
+_DB_QUERY_DURATION = _Histogram(
+    "db_query_duration_seconds",
+    "DB query duration in seconds",
+    ["table"],
+)
+_slow_query_installed = False
 
 # ── 引擎（全局单例）──────────────────────────────────────────────────────────
 _engine: AsyncEngine | None = None
@@ -44,7 +50,7 @@ async def init_db() -> None:
         pool_size=settings.mysql.pool_size,
         max_overflow=settings.mysql.max_overflow,
         pool_pre_ping=False,  # aiomysql 的 ping() 签名不兼容 SQLAlchemy 的 do_ping
-        pool_recycle=3600,  # 1 小时回收连接，替代 pre_ping
+        pool_recycle=300,  # 5 分钟回收连接，避免云环境 NAT/LB 在 5-15 分钟切断导致 2006 报错
         echo=settings.app.debug,
     )
 
@@ -54,6 +60,31 @@ async def init_db() -> None:
         cursor = dbapi_con.cursor()
         cursor.execute("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci")
         cursor.close()
+
+    # 第三轮 #6：慢查询监控——超过阈值记录告警日志 + Prometheus 直方图
+    global _slow_query_installed
+    if not _slow_query_installed:
+        _slow_query_installed = True
+
+        @event.listens_for(_engine.sync_engine, "before_cursor_execute")
+        def _before_cursor(conn, cursor, statement, parameters, context, executemany):
+            conn.info.setdefault("_query_start", []).append(_time.monotonic())
+
+        @event.listens_for(_engine.sync_engine, "after_cursor_execute")
+        def _after_cursor(conn, cursor, statement, parameters, context, executemany):
+            start_times = conn.info.get("_query_start")
+            if not start_times:
+                return
+            start = start_times.pop()
+            elapsed_ms = (_time.monotonic() - start) * 1000
+            _DB_QUERY_DURATION.labels(table=_guess_table(statement)).observe(elapsed_ms / 1000.0)
+            if elapsed_ms >= _DB_SLOW_QUERY_MS:
+                _slog.get_logger(__name__).warning(
+                    "slow query detected",
+                    elapsed_ms=round(elapsed_ms, 1),
+                    threshold_ms=_DB_SLOW_QUERY_MS,
+                    statement=statement[:300],
+                )
 
     _session_factory = async_sessionmaker(
         bind=_engine,
@@ -81,6 +112,14 @@ def get_session_factory() -> async_sessionmaker[AsyncSession] | None:
     return _session_factory
 
 
+def _guess_table(statement: str) -> str:
+    """从 SQL 猜测主要表名（慢查询指标 label）"""
+    m = _re.search(r"(?:FROM|INTO|UPDATE|JOIN)\s+([\w.`]+)", statement, _re.I)
+    if m:
+        return m.group(1).strip("`").split(".")[-1]
+    return "unknown"
+
+
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI 依赖注入：获取 AsyncSession，用完自动关闭"""
     if _session_factory is None:
@@ -92,40 +131,3 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         except Exception:
             await session.rollback()
             raise
-
-
-# ── Agent MySQL 连接池（LangGraph Checkpointer 使用）────────────────────────
-
-
-async def get_agent_pool():
-    """获取 agent 连接池（LangGraph AIOMySQLSaver 使用），懒初始化。"""
-    global _agent_mysql_pool
-    if _agent_mysql_pool is not None:
-        return _agent_mysql_pool
-    async with _agent_pool_lock:
-        if _agent_mysql_pool is not None:
-            return _agent_mysql_pool
-        import aiomysql
-
-        _agent_mysql_pool = await aiomysql.create_pool(
-            host=settings.mysql.host,
-            port=settings.mysql.port,
-            user=settings.mysql.user,
-            password=settings.mysql.password,
-            db=settings.mysql.db,
-            charset="utf8mb4",
-            autocommit=True,
-            minsize=settings.mysql.agent_pool_minsize,
-            maxsize=settings.mysql.agent_pool_maxsize,
-            pool_recycle=3600,
-        )
-        return _agent_mysql_pool
-
-
-async def close_agent_pool() -> None:
-    """关闭 agent 连接池（在 lifespan 关闭时调用）"""
-    global _agent_mysql_pool
-    if _agent_mysql_pool is not None:
-        _agent_mysql_pool.terminate()
-        await _agent_mysql_pool.wait_closed()
-        _agent_mysql_pool = None
