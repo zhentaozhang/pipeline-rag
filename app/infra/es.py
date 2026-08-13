@@ -4,7 +4,7 @@ import structlog
 from elasticsearch import AsyncElasticsearch
 
 from app.config import get_settings
-from app.infra.circuit_breaker import CircuitBreakerConfig, CircuitBreakerRegistry
+from app.infra.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerRegistry
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
@@ -28,7 +28,12 @@ async def init_es() -> None:
     """在 lifespan 启动时调用"""
     global _es
     connect_timeout = settings.es.connect_timeout_ms / 1000.0
+    # 用 httpx transport（项目已有 httpx 依赖）替代默认 aiohttp transport——
+    # 修复「aiohttp 未安装导致 ES 客户端启动失败」（验证发现，生产同样会挂）
+    from elastic_transport._node._http_httpx import HttpxAsyncHttpNode
+
     _es = AsyncElasticsearch(
+        node_class=HttpxAsyncHttpNode,
         hosts=[settings.es.base_url],
         basic_auth=(settings.es.user, settings.es.password)
         if settings.es.user and settings.es.password
@@ -66,7 +71,7 @@ def get_es() -> AsyncElasticsearch:
     return _es
 
 
-def get_es_breaker() -> object:
+def get_es_breaker() -> CircuitBreaker:
     return _es_breaker
 
 
