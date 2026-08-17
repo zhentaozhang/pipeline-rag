@@ -1,10 +1,11 @@
+import asyncio
 import types
 
 import pytest
 
 import app.rag.engine as engine_module
-from app.chat.schema import Evidence, ExecutionPlan, SubQuestion, SubQuestionEvidence
 from app.common.enums import ExecutionMode
+from app.contracts import Evidence, ExecutionPlan, SubQuestion, SubQuestionEvidence
 from app.rag.engine import (
     RagRetrievalContext,
     RagRetrievalEngine,
@@ -86,13 +87,19 @@ class TestRagRetrievalContext:
 
 class TestResolveScore:
     def test_original_score_priority(self):
-        assert RagRetrievalEngine()._resolve_score(make_evidence(score=0.1, original_score=0.9)) == 0.9
+        assert (
+            RagRetrievalEngine()._resolve_score(make_evidence(score=0.1, original_score=0.9)) == 0.9
+        )
 
     def test_score_fallback_when_original_zero(self):
-        assert RagRetrievalEngine()._resolve_score(make_evidence(original_score=0.0, score=0.5)) == 0.0
+        assert (
+            RagRetrievalEngine()._resolve_score(make_evidence(original_score=0.0, score=0.5)) == 0.0
+        )
 
     def test_zero_when_both_zero(self):
-        assert RagRetrievalEngine()._resolve_score(make_evidence(original_score=0.0, score=0.0)) == 0.0
+        assert (
+            RagRetrievalEngine()._resolve_score(make_evidence(original_score=0.0, score=0.0)) == 0.0
+        )
 
 
 class TestApplyEvidenceGate:
@@ -134,7 +141,9 @@ class TestApplyEvidenceGate:
         assert [e.chunk_id for e in out.documents] == ["a"]
 
     def test_keyword_floor_zero_keeps_all(self, monkeypatch):
-        monkeypatch.setattr(engine_module, "settings", make_settings(rag=dict(keyword_score_ratio=0.0)))
+        monkeypatch.setattr(
+            engine_module, "settings", make_settings(rag=dict(keyword_score_ratio=0.0))
+        )
         result = RetrievalChannelResult(
             channel_name="keyword",
             documents=[
@@ -174,7 +183,17 @@ class TestApplyRerankFilterAndTopk:
         assert [e.chunk_id for e in out] == ["0", "1"]
 
     def test_min_rerank_filters_low(self, monkeypatch):
-        monkeypatch.setattr(engine_module, "settings", make_settings(rag=dict(rerank_min_score=0.5, final_top_k=10)))
+        monkeypatch.setattr(
+            engine_module,
+            "settings",
+            make_settings(
+                rag=dict(
+                    rerank_min_score=0.5,
+                    final_top_k=10,
+                    rerank_filter_starvation_guard_enabled=False,
+                )
+            ),
+        )
         docs = [
             make_evidence(chunk_id="a", rerank_score=0.8),
             make_evidence(chunk_id="b", rerank_score=0.3),
@@ -183,13 +202,17 @@ class TestApplyRerankFilterAndTopk:
         assert [e.chunk_id for e in out] == ["a"]
 
     def test_missing_rerank_score_passes_with_default_one(self, monkeypatch):
-        monkeypatch.setattr(engine_module, "settings", make_settings(rag=dict(rerank_min_score=0.5, final_top_k=10)))
+        monkeypatch.setattr(
+            engine_module, "settings", make_settings(rag=dict(rerank_min_score=0.5, final_top_k=10))
+        )
         docs = [make_evidence(chunk_id="a")]  # rerank_score 默认 0.0 -> (e.rerank_score or 1.0)=1.0
         out = RagRetrievalEngine()._apply_rerank_filter_and_topk(docs)
         assert [e.chunk_id for e in out] == ["a"]
 
     def test_no_rerank_scores_skips_filter(self, monkeypatch):
-        monkeypatch.setattr(engine_module, "settings", make_settings(rag=dict(rerank_min_score=0.9)))
+        monkeypatch.setattr(
+            engine_module, "settings", make_settings(rag=dict(rerank_min_score=0.9))
+        )
         docs = [make_evidence(chunk_id="a", rerank_score=0.0)]
         out = RagRetrievalEngine()._apply_rerank_filter_and_topk(docs)
         assert [e.chunk_id for e in out] == ["a"]
@@ -197,7 +220,15 @@ class TestApplyRerankFilterAndTopk:
     def test_all_below_threshold_keeps_top1_not_empty(self, monkeypatch):
         """阈值语义失效（整查询低分区间）时保留最高分 top-1，避免空证据拒答"""
         monkeypatch.setattr(
-            engine_module, "settings", make_settings(rag=dict(rerank_min_score=0.35, final_top_k=10))
+            engine_module,
+            "settings",
+            make_settings(
+                rag=dict(
+                    rerank_min_score=0.35,
+                    final_top_k=10,
+                    rerank_filter_starvation_guard_enabled=False,
+                )
+            ),
         )
         docs = [
             make_evidence(chunk_id="high", rerank_score=0.17),
@@ -315,7 +346,9 @@ class TestRewriteQuery:
             async def rewrite(self, question, force=False):
                 return types.SimpleNamespace(rewritten="改写后的问题")
 
-        monkeypatch.setattr("app.orchestrator.query_rewriter.ChatQueryRewriteService", FakeRewriteService)
+        monkeypatch.setattr(
+            "app.orchestrator.query_rewriter.ChatQueryRewriteService", FakeRewriteService
+        )
         assert await RagRetrievalEngine()._rewrite_query("原问题") == "改写后的问题"
 
     @pytest.mark.asyncio
@@ -324,7 +357,9 @@ class TestRewriteQuery:
             async def rewrite(self, question, force=False):
                 raise RuntimeError("down")
 
-        monkeypatch.setattr("app.orchestrator.query_rewriter.ChatQueryRewriteService", BrokenService)
+        monkeypatch.setattr(
+            "app.orchestrator.query_rewriter.ChatQueryRewriteService", BrokenService
+        )
         assert await RagRetrievalEngine()._rewrite_query("原问题") == ""
 
 
@@ -350,7 +385,9 @@ def mock_engine_deps(monkeypatch):
         async def build(self, plan):
             return plan
 
-    def install(vector_docs=None, keyword_docs=None, vector_error=None, keyword_error=None, settings=None):
+    def install(
+        vector_docs=None, keyword_docs=None, vector_error=None, keyword_error=None, settings=None
+    ):
         monkeypatch.setattr(
             "app.rag.retrieve_request_factory.DocumentRetrieveRequestFactory",
             FakeFactory,
@@ -480,7 +517,9 @@ class TestRetrieveWithCorrection:
             async def elevate(self, docs, session=None):
                 return docs
 
-        monkeypatch.setattr("app.rag.retrieve_request_factory.DocumentRetrieveRequestFactory", FakeFactory)
+        monkeypatch.setattr(
+            "app.rag.retrieve_request_factory.DocumentRetrieveRequestFactory", FakeFactory
+        )
         monkeypatch.setattr(
             engine_module,
             "settings",
@@ -489,7 +528,9 @@ class TestRetrieveWithCorrection:
         monkeypatch.setattr(engine_module, "ParentBlockElevator", FakeElevator2)
         channel = SecondRoundVector()
         monkeypatch.setattr("app.rag.channels.vector.VectorRetrievalChannel", lambda: channel)
-        monkeypatch.setattr("app.rag.channels.keyword.KeywordRetrievalChannel", lambda: AlwaysEmptyVector())
+        monkeypatch.setattr(
+            "app.rag.channels.keyword.KeywordRetrievalChannel", lambda: AlwaysEmptyVector()
+        )
 
         engine = RagRetrievalEngine()
         plan = make_plan()
@@ -497,3 +538,229 @@ class TestRetrieveWithCorrection:
         assert calls["rewrite"] == 1
         assert not ctx.is_empty
         assert any("已按改写查询重查" in n for n in ctx.retrieval_notes)
+
+    @pytest.mark.asyncio
+    async def test_retrieve_preserves_factory_augmented_sub_questions(self, monkeypatch):
+        captured_sub_qs = []
+
+        class FakeChannel:
+            async def retrieve(self, sub_q):
+                captured_sub_qs.append(sub_q)
+                return [make_evidence(chunk_id="c1")]
+
+        class FakeElevator:
+            async def elevate(self, docs, session=None):
+                return docs
+
+        monkeypatch.setattr(engine_module, "settings", make_settings())
+        monkeypatch.setattr(engine_module, "ParentBlockElevator", FakeElevator)
+        monkeypatch.setattr("app.rag.channels.vector.VectorRetrievalChannel", FakeChannel)
+        monkeypatch.setattr("app.rag.channels.keyword.KeywordRetrievalChannel", FakeChannel)
+
+        engine = RagRetrievalEngine()
+        plan = make_plan(
+            tenant_id="tenant_x",
+            selected_document_id="999",
+            sub_questions=[
+                SubQuestion(
+                    index=0,
+                    text="原始问题",
+                    original="原始问题",
+                    tenant_id="tenant_x",
+                    doc_ids=["999"],
+                )
+            ],
+            retrieval_sub_questions=["原始问题"],
+        )
+
+        # 仅需触发检索以捕获传给 channel 的子问题，返回值本身不参与断言
+        await engine.retrieve(plan)
+        assert len(captured_sub_qs) > 0
+        # Check that the sub_question received by channel has tenant_id and doc_ids preserved
+        assert captured_sub_qs[0].tenant_id == "tenant_x"
+        assert "999" in captured_sub_qs[0].doc_ids
+
+
+class TestEvidenceSufficiencyUnknown:
+    """JEV 不可用时"证据充分性"是未知，不是 True —— 未知必须留痕。"""
+
+    @pytest.mark.asyncio
+    async def test_unknown_sufficiency_is_recorded_in_notes(self, monkeypatch):
+        async def _none(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr("app.infra.jev_client.jev_decide", _none)
+        engine = RagRetrievalEngine()
+        ctx = RagRetrievalContext(
+            sub_question_evidence_list=[
+                SubQuestionEvidence(
+                    sub_question=SubQuestion(index=0, text="q"),
+                    evidences=[make_evidence()],
+                )
+            ]
+        )
+
+        assert await engine._evidence_is_sufficient("q", ctx) is True
+        assert any("充分性" in note for note in ctx.retrieval_notes)
+
+    @pytest.mark.asyncio
+    async def test_known_insufficiency_does_not_add_unknown_note(self, monkeypatch):
+        async def _false(*args, **kwargs):
+            return False
+
+        monkeypatch.setattr("app.infra.jev_client.jev_decide", _false)
+        engine = RagRetrievalEngine()
+        ctx = RagRetrievalContext(
+            sub_question_evidence_list=[
+                SubQuestionEvidence(
+                    sub_question=SubQuestion(index=0, text="q"),
+                    evidences=[make_evidence()],
+                )
+            ]
+        )
+
+        assert await engine._evidence_is_sufficient("q", ctx) is False
+        assert not any("充分性" in note for note in ctx.retrieval_notes)
+
+
+class TestCorrectiveRetrievalMerge:
+    """纠错重查只能补充证据，不能把第一轮已召回的片段丢掉。"""
+
+    @staticmethod
+    def _ctx(chunk_id: str) -> RagRetrievalContext:
+        return RagRetrievalContext(
+            retrieval_question="q",
+            sub_question_evidence_list=[
+                SubQuestionEvidence(
+                    sub_question=SubQuestion(index=0, text="q"),
+                    evidences=[make_evidence(chunk_id=chunk_id)],
+                )
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_second_round_merges_instead_of_replacing(self, monkeypatch):
+        monkeypatch.setattr(
+            engine_module,
+            "settings",
+            make_settings(
+                rag=dict(corrective_retrieval_enabled=True, corrective_retrieval_max_rounds=1)
+            ),
+        )
+        rounds = [self._ctx("first"), self._ctx("second")]
+        engine = RagRetrievalEngine()
+
+        async def fake_retrieve(plan, tracer=None):
+            return rounds.pop(0)
+
+        async def fake_rewrite(question):
+            return "改写后的查询"
+
+        async def fake_sufficient(question, context):
+            return False
+
+        engine.retrieve = fake_retrieve
+        engine._rewrite_query = fake_rewrite
+        engine._evidence_is_sufficient = fake_sufficient
+
+        ctx = await engine.retrieve_with_correction(make_plan())
+        chunk_ids = {ev.chunk_id for se in ctx.sub_question_evidence_list for ev in se.evidences}
+        assert chunk_ids == {"first", "second"}
+        assert any("合并" in note for note in ctx.retrieval_notes)
+
+    @pytest.mark.asyncio
+    async def test_empty_first_round_is_pure_replace(self, monkeypatch):
+        monkeypatch.setattr(
+            engine_module,
+            "settings",
+            make_settings(
+                rag=dict(corrective_retrieval_enabled=True, corrective_retrieval_max_rounds=1)
+            ),
+        )
+        empty = RagRetrievalContext(retrieval_question="q", sub_question_evidence_list=[])
+        rounds = [empty, self._ctx("second")]
+        engine = RagRetrievalEngine()
+
+        async def fake_retrieve(plan, tracer=None):
+            return rounds.pop(0)
+
+        async def fake_rewrite(question):
+            return "改写后的查询"
+
+        async def fake_sufficient(question, context):
+            return False
+
+        engine.retrieve = fake_retrieve
+        engine._rewrite_query = fake_rewrite
+        engine._evidence_is_sufficient = fake_sufficient
+
+        ctx = await engine.retrieve_with_correction(make_plan())
+        chunk_ids = {ev.chunk_id for se in ctx.sub_question_evidence_list for ev in se.evidences}
+        assert chunk_ids == {"second"}
+
+
+class TestChannelErrorVisibility:
+    """通道内部吞掉的异常必须能被归因为"通道故障"，否则会被读成"知识库为空"。"""
+
+    @pytest.mark.asyncio
+    async def test_swallowed_error_becomes_channel_error(self, monkeypatch):
+        class _BrokenChannel:
+            def __init__(self):
+                self.last_error = "embedding api down"
+
+            async def retrieve(self, sub_q):
+                return []
+
+        monkeypatch.setattr(
+            "app.rag.channels.vector.VectorRetrievalChannel", lambda: _BrokenChannel()
+        )
+        monkeypatch.setattr(
+            engine_module, "settings", make_settings(rag=dict(keyword_channel_enabled=False))
+        )
+
+        engine = RagRetrievalEngine()
+        notes: list[str] = []
+        results = await engine._parallel_channel_retrieve(SubQuestion(index=0, text="q"), 1, notes)
+
+        assert len(results) == 1
+        assert results[0].error_message == "embedding api down"
+        assert any("embedding api down" in n for n in notes)
+
+
+class TestNotesOrdering:
+    """并行子问题写入的 notes 必须按子问题序号稳定排序，否则同一输入每次顺序不同。"""
+
+    @pytest.mark.asyncio
+    async def test_notes_are_ordered_by_sub_question_index(self, monkeypatch):
+        monkeypatch.setattr(
+            engine_module,
+            "settings",
+            make_settings(rag=dict(sub_question_max_concurrency=3)),
+        )
+
+        class _SlowChannel:
+            """索引越小的通道越慢，制造"完成顺序 ≠ 发起顺序"。"""
+
+            async def retrieve(self, sub_q):
+                if sub_q.index == 0:
+                    await asyncio.sleep(0.03)
+                else:
+                    await asyncio.sleep(0)
+                raise RuntimeError(f"boom-{sub_q.index}")
+
+        monkeypatch.setattr(
+            "app.rag.channels.vector.VectorRetrievalChannel", lambda: _SlowChannel()
+        )
+
+        engine = RagRetrievalEngine()
+        plan = make_plan(
+            sub_questions=[
+                SubQuestion(index=0, text="问题零"),
+                SubQuestion(index=1, text="问题一"),
+            ],
+            retrieval_sub_questions=["问题零", "问题一"],
+        )
+        ctx = await engine.retrieve(plan)
+        notes = [n for n in ctx.retrieval_notes if "检索失败或超时" in n]
+        # note 里的序号是 1-based：必须 1 在前、2 在后，而不是按完成顺序
+        assert [n.split("子问题")[1][0] for n in notes] == ["1", "1", "2", "2"]
