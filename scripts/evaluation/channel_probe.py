@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -17,6 +18,23 @@ import structlog
 from scripts.evaluation.runner import _build_plan
 
 logger = structlog.get_logger(__name__)
+
+
+def build_probe_row(
+    question_id: str,
+    hits: list[str],
+    gold: set[str] | None,
+    *,
+    top_k: int,
+    extra_gold: set[str] | None = None,
+) -> dict[str, Any]:
+    """构造一行探针结果。gold 必须是 list（JSON 报告里 set 不可序列化）。"""
+    merged = {str(g) for g in (gold or set())} | {str(g) for g in (extra_gold or set())}
+    return {
+        "question_id": question_id,
+        "hits": [str(h) for h in hits][:top_k],
+        "gold": sorted(merged),
+    }
 
 
 def summarize_probe(rows: list[dict[str, Any]], *, k: int) -> dict[str, Any]:
@@ -62,8 +80,7 @@ async def probe(channel: str, *, top_k: int, gold: dict[str, dict]) -> list[dict
     from app.rag.channels.vector import VectorRetrievalChannel
 
     # Task 2 之前还没有 combined.py：先用 85 题；Task 2 完成后改成
-    #   from scripts.evaluation.datasets.combined import ALL_QUESTIONS
-    from scripts.evaluation.datasets.employee_dataset import EMPLOYEE_DATASET as ALL_QUESTIONS
+    from scripts.evaluation.datasets.combined import ALL_QUESTIONS
 
     await init_pg()
     await init_es()
@@ -77,12 +94,13 @@ async def probe(channel: str, *, top_k: int, gold: dict[str, dict]) -> list[dict
                 evidences = await impl.retrieve(sub_q)
                 hits.extend(str(ev.chunk_id) for ev in evidences[:top_k])
             rows.append(
-                {
-                    "question_id": q.id,
-                    "hits": hits[:top_k],
-                    "gold": set((gold.get(q.id) or {}).get("relevant_chunk_ids") or [])
-                    | set(q.relevant_chunk_ids or []),
-                }
+                build_probe_row(
+                    q.id,
+                    hits,
+                    (gold.get(q.id) or {}).get("relevant_chunk_ids") or [],
+                    top_k=top_k,
+                    extra_gold=q.relevant_chunk_ids or [],
+                )
             )
     finally:
         await close_es()
@@ -106,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
     rows = asyncio.run(probe(parsed.channel, top_k=parsed.top_k, gold=gold))
     summary = summarize_probe(rows, k=parsed.top_k)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    # 默认 --out 在 reports/ 下，而 reports/ 不入库；目录不存在时不要抛 FileNotFoundError
+    Path(parsed.out).parent.mkdir(parents=True, exist_ok=True)
     with open(parsed.out, "w", encoding="utf-8") as fh:
         json.dump({"summary": summary, "rows": rows}, fh, ensure_ascii=False, indent=2)
     return 0
