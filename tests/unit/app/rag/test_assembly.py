@@ -1,12 +1,11 @@
-
-from app.chat.schema import (
+from app.common.enums import ExecutionMode
+from app.contracts import (
     AnswerHistoryContext,
     Evidence,
     ExecutionPlan,
     SubQuestion,
     SubQuestionEvidence,
 )
-from app.common.enums import ExecutionMode
 from app.rag.assembly import PromptAssemblyService, PromptBudget
 
 
@@ -18,6 +17,8 @@ def make_ev(
     source_type="document",
     url=None,
     section_title="1.1",
+    section_path="",
+    document_name="",
 ):
     return Evidence(
         chunk_id=chunk_id,
@@ -28,6 +29,8 @@ def make_ev(
         reference_id=ref_id,
         url=url,
         section_title=section_title,
+        section_path=section_path,
+        document_name=document_name,
     )
 
 
@@ -96,6 +99,35 @@ class TestPromptBudget:
         assert b.rendered_reference_details == ["detail1"]
         assert b.omitted_reference_details == ["detail2"]
 
+    def test_chars_unit_is_default(self):
+        # 默认口径 chars：_size 直接返回字符数
+        b = PromptBudget(100, 100)
+        assert b.is_chars
+        assert b._size("中" * 100) == 100
+
+    def test_tokens_unit_uses_cjk_estimate(self, monkeypatch):
+        import types
+
+        fake_settings = types.SimpleNamespace(
+            rag=types.SimpleNamespace(prompt_budget_unit="tokens")
+        )
+        monkeypatch.setattr("app.rag.assembly.settings", fake_settings)
+        b = PromptBudget(100, 100)
+        assert not b.is_chars
+        # 中文 1 字≈1/1.5 token → 100 字 ≈ 66 token
+        assert b._size("中" * 100) == 66
+
+    def test_tokens_unit_ascii_estimate(self, monkeypatch):
+        import types
+
+        fake_settings = types.SimpleNamespace(
+            rag=types.SimpleNamespace(prompt_budget_unit="tokens")
+        )
+        monkeypatch.setattr("app.rag.assembly.settings", fake_settings)
+        b = PromptBudget(100, 100)
+        # ASCII 约 4 字符/token → 100 字符 = 25 token
+        assert b._size("a" * 100) == 25
+
 
 class TestUniqueKey:
     def test_chunk_id_priority(self):
@@ -128,18 +160,28 @@ class TestTrimSnippet:
 
 
 class TestEstimateTokens:
-    def test_quarter(self):
-        assert PromptAssemblyService._estimate_tokens(100) == 25
+    def test_ascii_quarter(self):
+        # ASCII：约 4 字符/token
+        assert PromptAssemblyService._estimate_tokens("a" * 100) == 25
+
+    def test_cjk_not_underestimated(self):
+        # 中文不能被 chars//4 低估（D4：复用 CJK 感知口径）
+        assert PromptAssemblyService._estimate_tokens("中" * 100) > 25
 
     def test_at_least_one(self):
-        assert PromptAssemblyService._estimate_tokens(0) == 1
+        assert PromptAssemblyService._estimate_tokens("") == 1
 
 
 class TestRenderReferenceBlock:
     def test_web_format(self):
         ev = make_ev(
-            chunk_id="", title="网页标题", ref_id=3, source_type="web", url="http://u",
-            content="c" * 50, section_title=None,
+            chunk_id="",
+            title="网页标题",
+            ref_id=3,
+            source_type="web",
+            url="http://u",
+            content="c" * 50,
+            section_title=None,
         )
         block = PromptAssemblyService()._render_web_reference(ev)
         assert block == "[3] 网页：网页标题；链接：http://u\n摘要：" + "c" * 50 + "\n"
@@ -149,17 +191,86 @@ class TestRenderReferenceBlock:
         block = PromptAssemblyService()._render_document_reference(ev)
         assert "[1] 文档：文档A；章节：2.3\n内容：" in block
 
-    def test_web_snippet_truncated_to_900(self):
+    def test_web_snippet_uses_configured_limit(self, monkeypatch):
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings().rag, "reference_snippet_max_chars", 500)
         ev = make_ev(
-            chunk_id="", ref_id=1, source_type="web", url="http://u", content="a" * 1200
+            chunk_id="", ref_id=1, source_type="web", url="http://u", content="a" * 400 + "b" * 800
         )
         block = PromptAssemblyService()._render_web_reference(ev)
-        assert "a" * 900 + "..." in block
+        assert "a" * 400 + "b" * 100 + "..." in block
+        assert "b" * 101 not in block
 
-    def test_document_snippet_truncated_to_1100(self):
+    def test_web_snippet_not_capped_below_config(self):
+        """网页证据不得被硬编码的 900 截断，必须与文档证据共用同一配置。"""
+        ev = make_ev(
+            chunk_id="", ref_id=1, source_type="web", url="http://u", content="a" * 400 + "b" * 800
+        )
+        block = PromptAssemblyService()._render_web_reference(ev)
+        assert "b" * 800 in block
+
+    def test_document_snippet_truncated_to_config_limit(self, monkeypatch):
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings().rag, "reference_snippet_max_chars", 1100)
         ev = make_ev(chunk_id="c1", ref_id=1, content="a" * 1500)
         block = PromptAssemblyService()._render_document_reference(ev)
         assert "a" * 1100 + "..." in block
+
+
+class TestDocumentHeaderMetadata:
+    """文档引用块必须使用显式元数据，而不是把章节路径当文档名。"""
+
+    def test_prefers_document_name_over_title(self):
+        ev = make_ev(
+            chunk_id="c1",
+            ref_id=1,
+            title="1. 总则 > 1.2 试用期",
+            document_name="员工手册",
+            section_path="1. 总则 > 1.2 试用期",
+            section_title="1.2 试用期",
+        )
+        block = PromptAssemblyService()._render_document_reference(ev)
+        assert block.startswith("[1] 文档：员工手册；章节：1. 总则 > 1.2 试用期\n内容：")
+        assert "未识别" not in block
+
+    def test_appends_leaf_when_not_contained_in_path(self):
+        ev = make_ev(
+            chunk_id="c1",
+            ref_id=2,
+            document_name="差旅制度",
+            section_path="第二章",
+            section_title="住宿标准",
+        )
+        block = PromptAssemblyService()._render_document_reference(ev)
+        assert block.startswith("[2] 文档：差旅制度；章节：第二章 › 住宿标准\n内容：")
+
+    def test_section_path_only(self):
+        ev = make_ev(chunk_id="c1", ref_id=3, section_path="2. 报销", section_title=None)
+        block = PromptAssemblyService()._render_document_reference(ev)
+        assert block.startswith("[3] 文档：文档A；章节：2. 报销\n内容：")
+
+    def test_unidentified_when_all_metadata_missing(self):
+        ev = make_ev(chunk_id="c1", ref_id=4, section_path="", section_title=None)
+        block = PromptAssemblyService()._render_document_reference(ev)
+        assert "章节：未识别" in block
+
+    def test_soft_window_header_matches_full_header(self):
+        """预算不足时走软窗口裁剪，header 必须与完整渲染一致（含章节信息）。"""
+        svc = PromptAssemblyService()
+        ev = make_ev(
+            chunk_id="c1",
+            ref_id=5,
+            content="y" * 3000,
+            document_name="员工手册",
+            section_path="1. 总则",
+            section_title="总则",
+        )
+        ev.child_chunk_text = "y" * 100
+        budget = PromptBudget(total_budget=400, per_sub_question_budget=400)
+        rendered = svc._append_references([ev], set(), budget)
+        assert "文档：员工手册；章节：1. 总则\n内容：" in rendered
 
 
 class TestReferenceSummary:
@@ -229,7 +340,9 @@ class TestAppendReferences:
     def test_reuse_line(self):
         svc = PromptAssemblyService()
         keys = {"DOCUMENT:c1"}
-        out = svc._append_references([make_ev(chunk_id="c1", ref_id=1)], keys, PromptBudget(1000, 1000))
+        out = svc._append_references(
+            [make_ev(chunk_id="c1", ref_id=1)], keys, PromptBudget(1000, 1000)
+        )
         assert out == "- 复用证据 [1]"
 
     def test_budget_exhausted_omits_rest(self):
@@ -239,8 +352,34 @@ class TestAppendReferences:
         out = svc._append_references(evs, set(), budget)
         assert budget.rendered_reference_count == 1
         assert budget.omitted_reference_count == 1
-        assert "- 其余证据因上下文预算限制已省略" in out
+        assert "- 部分证据因上下文预算限制已省略" in out
         assert "DOCUMENT:c2" not in out.split("\n")[-1]
+
+    def test_oversized_block_does_not_starve_following_evidence(self):
+        """单个超长父块只能占用剩余预算的一半，后面的小块仍必须有机会进入。"""
+        svc = PromptAssemblyService()
+        evs = [
+            make_ev(chunk_id="c1", ref_id=1, content="a" * 5000),
+            make_ev(chunk_id="c2", ref_id=2, content="b" * 100),
+        ]
+        budget = PromptBudget(600, 600)
+        out = svc._append_references(evs, set(), budget)
+        assert "[1] 文档：" in out
+        assert "[2] 文档：" in out
+        assert budget.rendered_reference_count == 2
+
+    def test_skipped_block_does_not_break_remaining_loop(self):
+        """放不下的块应跳过而不是中断整个循环（break → continue）。"""
+        svc = PromptAssemblyService()
+        evs = [
+            make_ev(chunk_id="c1", ref_id=1, content="a" * 5000),
+            make_ev(chunk_id="c2", ref_id=2, content="b" * 20),
+        ]
+        budget = PromptBudget(300, 300)
+        out = svc._append_references(evs, set(), budget)
+        assert "[2] 文档：" in out
+        assert budget.omitted_reference_count == 1
+        assert budget.rendered_reference_count == 1
 
 
 class TestBuildEvidenceBlocks:
@@ -302,9 +441,7 @@ class TestBuildUserPrompt:
 
     def test_retrieval_question_shown_when_different(self):
         svc = PromptAssemblyService()
-        plan = make_plan(
-            original_question="如何配置", retrieval_question="如何配置日志并重启服务"
-        )
+        plan = make_plan(original_question="如何配置", retrieval_question="如何配置日志并重启服务")
         out = svc._build_user_prompt(plan, [make_sq(1)], PromptBudget(1000, 1000), set())
         assert "如何配置日志并重启服务" in out
 
@@ -385,7 +522,7 @@ class TestAssemble:
         sub.evidences = [make_ev(chunk_id="c1", ref_id=1)]
         result = svc.assemble(make_plan(), [sub])
         assert result.omitted_reference_count == 1
-        assert "其余证据因上下文预算限制已省略" in result.user_prompt
+        assert "部分证据因上下文预算限制已省略" in result.user_prompt
 
     def test_dedup_applied_in_assemble(self, monkeypatch):
         import types
@@ -431,3 +568,48 @@ class TestAssemble:
         result = svc.assemble(make_plan(), subs)
         assert result.total_budget < 100000
         assert result.omitted_reference_count >= 0
+
+
+class TestWidenedFinalTopK:
+    """组席宽度从 8 加宽到 16（config 默认）后，预算必须装得下。"""
+
+    def test_sixteen_typical_parents_all_render(self):
+        """实测父块正文均值约 270 字符；16 块约 4.3k，远低于 per_subquestion=8000。"""
+        svc = PromptAssemblyService()
+        evs = [make_ev(chunk_id=f"c{i}", ref_id=i, content="甲" * 270) for i in range(1, 17)]
+        budget = PromptBudget(20000, 8000)
+        out = svc._append_references(evs, set(), budget)
+
+        assert budget.rendered_reference_count == 16
+        assert budget.omitted_reference_count == 0
+        assert "[16] 文档：" in out
+
+
+class TestAnswerGroundingContract:
+    """生成侧证据对齐合同：数值必须带引用、多条款题逐条对齐。"""
+
+    def test_contract_is_injected_by_default(self, monkeypatch):
+        # 本机 .env 配了自定义 RAG_ANSWER_SYSTEM_PROMPT，这里显式构造"内置提示词"场景
+        import types
+
+        fake_rag = types.SimpleNamespace(
+            answer_system_prompt="",
+            answer_max_chars=0,
+            answer_grounding_contract_enabled=True,
+        )
+        monkeypatch.setattr("app.rag.assembly.settings", types.SimpleNamespace(rag=fake_rag))
+        prompt = PromptAssemblyService()._build_system_prompt(make_plan())
+        assert "逐条" in prompt
+        assert "引用编号" in prompt
+
+    def test_contract_can_be_disabled(self, monkeypatch):
+        import types
+
+        fake_rag = types.SimpleNamespace(
+            answer_system_prompt="",
+            answer_max_chars=0,
+            answer_grounding_contract_enabled=False,
+        )
+        monkeypatch.setattr("app.rag.assembly.settings", types.SimpleNamespace(rag=fake_rag))
+        prompt = PromptAssemblyService()._build_system_prompt(make_plan())
+        assert "逐条列出" not in prompt
