@@ -1,22 +1,7 @@
 """回答落地校验（零成本确定性兜底）：文档名与条款号必须能在本轮证据里找到。
 
-背景（实证）：7 道不可答题里有 5 道编造了语料中根本不存在的文档与条款
-（如《员工在职进修与专业资格考证补贴办法》第 5.1 条）。当时的引用校验只在回答
-含 ``[n]`` 时才启动，且完全依赖 LLM/JEV 打分——于是"没有引用、但编了一份文档"
-这种最伤信任的失败模式完全没有兜底。
-
-本模块只做**不含任何模型调用**的确定性检查，三个问句：
-
-1. ``[n]`` 指向的编号是否存在？（悬空引用必然不成立）
-2. 回答提到的《文档名》是否出现在本轮证据里？
-3. 回答提到的"第 N 条"是否出现在**该句所引用**的证据里？（该句无引用时放宽到全部证据）
-
-刻意保守的两条规则：
-
-* 断言式提及才算：紧邻"未收录/未找到/没有/不存在……"等否定线索的提及视为
-  诚实拒答，不判为幻觉（否则正确的"知识库中未找到《X》"会被误杀）。
-* 只有**确定不成立**时才阻断；无法证明不成立的（例如证据里没有条款号但语义
-  可能一致）不阻断，交给 LLM/JEV 审计。
+只做不含模型调用的三项检查；两条保守规则与实证见
+docs/engineering-notes.md「app/chat/answer_grounding.py」。
 """
 
 from __future__ import annotations
@@ -30,6 +15,14 @@ _DOC_NAME_RE = re.compile(r"《([^》]{2,80})》")
 _CLAUSE_RE = re.compile(r"第\s*(\d{1,3}(?:\.\d{1,3})?|[零一二三四五六七八九十]{1,3})\s*条")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 _SENTENCE_RE = re.compile(r"(?<=[。！？!?；;\n])")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,、]")
+
+# 量化断言：出现数字 + 计量单位/条款形式，这类句子最需要可溯源
+_QUANT_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:元|块|天|日|个月|月|年|%|％|次|小时|人|晚|公里|km|倍|万))"
+    r"|(?:\d+(?:\.\d+)?\s*条)"
+    r"|第\s*(?:\d{1,3}|[零一二三四五六七八九十]{1,3})\s*条"
+)
 
 _NEGATION_CUES = (
     "未收录",
@@ -76,6 +69,12 @@ class GroundingIssue:
 class GroundingReport:
     dangling_citations: tuple[int, ...] = ()
     issues: tuple[GroundingIssue, ...] = ()
+    # 含数值/条款但没有任何引用编号的句子（可溯源性问题，只报告不阻断）
+    uncited_claims: tuple[str, ...] = ()
+    # 回答里的量与它引用的证据对不上（judge 对这类错误几乎无感，确定性校验能抓到）
+    numeric_mismatches: tuple[Any, ...] = ()
+    # 证据是禁止性表述、回答却只说"可以/允许"（极性翻转）
+    polarity_mismatches: tuple[Any, ...] = ()
 
     @property
     def blocking(self) -> bool:
@@ -97,9 +96,21 @@ class GroundingReport:
     def to_meta(self) -> dict[str, Any]:
         return {
             "dangling_citations": list(self.dangling_citations),
+            "uncited_claims": [c[:80] for c in self.uncited_claims],
             "issues": [
                 {"kind": i.kind, "claim": i.claim, "citations": list(i.citations)}
                 for i in self.issues
+            ],
+            "numeric_mismatches": [
+                {"value": getattr(n, "raw", ""), "citations": list(getattr(n, "ref_ids", ()))}
+                for n in self.numeric_mismatches
+            ],
+            "polarity_mismatches": [
+                {
+                    "claim": getattr(n, "sentence", "")[:80],
+                    "citations": list(getattr(n, "ref_ids", ())),
+                }
+                for n in self.polarity_mismatches
             ],
         }
 
@@ -144,9 +155,15 @@ def _citation_ids(
     explicit: list[int] = []
     for ref in refs:
         raw = ref.get("id") if isinstance(ref, Mapping) else None
+        # 只接受 int 与纯数字字符串：`int(x)` 对 `"12"`/`12`/`12.0` 都成立，
+        # 但也会静默接受 `True`（→1）与 `b"12"`，而 `None`/`[]` 会抛异常。
+        # 显式判类型比 try/except + ignore 更能表达"只认这两种"。
+        if isinstance(raw, bool) or not isinstance(raw, int | str):
+            explicit = []
+            break
         try:
-            explicit.append(int(raw))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+            explicit.append(int(raw))
+        except ValueError:
             explicit = []
             break
     if explicit and len(explicit) == len(refs):
@@ -180,12 +197,27 @@ def _clause(num: str) -> int | None:
         return cn_to_int(num)
 
 
+def _clause_numbers(blob: str) -> set[int]:
+    """证据里出现的全部条款号（中文数字与阿拉伯数字都归一成整数）。"""
+    out: set[int] = set()
+    for match in _CLAUSE_RE.finditer(blob or ""):
+        raw = match.group(1)
+        if "." in raw:
+            continue
+        value = _clause(raw)
+        if value is not None:
+            out.add(value)
+    return out
+
+
 def _clause_matches(num: str, blob: str) -> bool:
     if "." in num:
         return _normalize(num) in _normalize(blob) or _normalize(f"第{num}条") in _normalize(blob)
     value = _clause(num)
     if value is None:
         return True  # 解析不了就不判负（保守）
+    if value in _clause_numbers(blob):
+        return True
     return _normalize(f"第{value}条") in _normalize(blob)
 
 
@@ -212,6 +244,7 @@ def audit_grounding(
 
     dangling: list[int] = []
     issues: list[GroundingIssue] = []
+    uncited: list[str] = []
 
     for sentence in _sentences(answer):
         cited = []
@@ -222,6 +255,13 @@ def audit_grounding(
                     cited.append(n)
             elif n not in dangling:
                 dangling.append(n)
+        # 量化断言按"逗号级片段"判定：一个长句里混了带引用和不带引用的数值很常见
+        for fragment in _CLAUSE_SPLIT_RE.split(sentence):
+            frag = fragment.strip()
+            if not frag or _CITATION_RE.search(frag):
+                continue
+            if _QUANT_RE.search(frag):
+                uncited.append(frag)
         scope = [by_id[n] for n in cited] if cited else refs
 
         for m in _DOC_NAME_RE.finditer(sentence):
@@ -243,9 +283,20 @@ def audit_grounding(
             label = f"第{num}条"
             issues.append(GroundingIssue("unknown_clause", label, tuple(cited)))
 
+    # 数字落地（零成本）：只报告、不阻断——合理推导（如"两项合计 900 元"）不该被硬拦，
+    # 但它足以让 JEV 的高置信放行失效，强制走一次 LLM 复核。
+    from app.chat.numeric_grounding import numeric_issues as _numeric_issues
+    from app.chat.numeric_grounding import polarity_issues as _polarity_issues
+
+    numeric = tuple(_numeric_issues(answer, refs))
+    polarity = tuple(_polarity_issues(answer, refs))
+
     return GroundingReport(
         dangling_citations=tuple(dangling),
         issues=tuple(issues),
+        uncited_claims=tuple(uncited),
+        numeric_mismatches=numeric,
+        polarity_mismatches=polarity,
     )
 
 
@@ -261,7 +312,8 @@ def needs_citation_check(
     """
     if _CITATION_RE.search(answer or ""):
         return True
-    return audit_grounding(answer, references).blocking
+    report = audit_grounding(answer, references)
+    return report.blocking or bool(report.numeric_mismatches)
 
 
 def grounding_note(report: GroundingReport) -> str:
