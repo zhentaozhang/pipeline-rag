@@ -11,8 +11,8 @@ from app.chat.answer_grounding import audit_grounding, grounding_note
 
 HANDBOOK = {
     "id": 1,
-    "title": "01_华远科技集团员工手册.md",
-    "document_name": "01_华远科技集团员工手册.md",
+    "title": "01_本集团员工手册.md",
+    "document_name": "01_本集团员工手册.md",
     "section_title": "第5条 试用期规定",
     "section_path": "第5条 试用期规定",
     "content": "第5条 试用期规定 劳动合同期限三个月以上不满一年的，试用期不得超过一个月。",
@@ -117,3 +117,69 @@ def test_grounding_note_names_the_offending_claims() -> None:
 
 def test_grounding_note_is_empty_when_clean() -> None:
     assert grounding_note(audit_grounding("试用期一个月[1]。", [HANDBOOK])) == ""
+
+
+_QUANT: dict = {
+    "content": "第9条 住宿费用限额 9.1 总监级及以上 800元/晚 A类城市",
+    "document_name": "02_差旅制度.md",
+}
+
+
+def test_uncited_quantitative_claim_is_reported() -> None:
+    """数值句没有引用编号 ⇒ 不可溯源（只报告，不阻断）。"""
+    report = audit_grounding("住宿上限是 800 元/晚，A 类城市。", [_QUANT])
+
+    assert report.blocking is False
+    assert report.uncited_claims == ("住宿上限是 800 元/晚",)
+
+
+def test_cited_quantitative_claim_is_not_reported() -> None:
+    report = audit_grounding("住宿上限是 800 元/晚[1]。", [_QUANT])
+
+    assert report.uncited_claims == ()
+
+
+def test_qualitative_sentence_is_not_reported() -> None:
+    report = audit_grounding("试用期由劳动合同期限决定。", [HANDBOOK])
+
+    assert report.uncited_claims == ()
+
+
+class TestNumericMismatch:
+    """数字落地：判报告知、不硬拦（可能是合理推导），但足以让 JEV 别放行。"""
+
+    def test_tampered_number_is_reported_but_not_blocking(self) -> None:
+        report = audit_grounding("总监级每日住宿上限 807 元[1]。", [HANDBOOK])
+
+        assert report.blocking is False, "数字不一致不直接拦，交 LLM 复核"
+        assert report.numeric_mismatches
+        meta = report.to_meta()
+        assert meta["numeric_mismatches"][0]["value"].startswith("807")
+
+    def test_matching_number_is_clean(self) -> None:
+        report = audit_grounding("试用期不得超过 1 个月[1]。", [HANDBOOK])
+
+        assert report.numeric_mismatches == ()
+
+
+def test_chinese_numeral_clause_matches_chinese_evidence():
+    """证据写"第二条"，回答也写"第二条" —— 不能因为内部统一成阿拉伯数字就判成假条款。"""
+    report = audit_grounding(
+        "第二条 差旅住宿城市标准（已作废）[1]",
+        [
+            {
+                "reference_id": 1,
+                "content": "第二条 2022版差旅住宿城市标准（已作废） 出差人员住宿费实行限额。",
+            }
+        ],
+    )
+    assert report.issues == ()
+    assert report.blocking is False
+
+
+def test_chinese_numeral_mismatch_is_still_caught():
+    report = audit_grounding(
+        "第九条 住宿费用限额[1]",
+        [{"reference_id": 1, "content": "第二条 差旅住宿城市标准（已作废）。"}],
+    )
+    assert [i.kind for i in report.issues] == ["unknown_clause"]

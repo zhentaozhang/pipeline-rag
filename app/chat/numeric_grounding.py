@@ -1,18 +1,13 @@
-"""确定性落地校验（零模型调用）：回答里的数字与极性，必须能在它自己引用的证据里对上。
+"""确定性落地校验（零模型调用）：回答里的数字与极性必须能在自己引用的证据里对上。
 
-两条规则都来自实测：
-- **数字**：judge 对"措辞不变、只改数字"几乎无感（faithfulness 0.986→0.56、
-  answer_correctness 0.742→0.289），而题库 20/85 是数值限额题；
-  标定集上"全部数字令牌必须出现在证据里"捕获 97.5% 的改数字样本、0% 误报。
-- **极性**：判据模型对"禁止→允许"同样不敏感（AUC 0.732，生产阈值下 52.5% 被放行）；
-  "证据含禁止性表述 + 回答只说可以/允许且无否定词"捕获 77.5%、0% 误报。
-
-保守原则：只报告、不阻断 —— 命中只会让"高置信跳过 LLM"失效，强制走一次复核。
+只报告、不阻断 —— 命中只会让"高置信跳过 LLM"失效；实测来源见
+docs/engineering-notes.md「app/chat/numeric_grounding.py」。
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 # 单位表：长的放前面，避免"万元"被"元"吃掉
@@ -214,7 +209,7 @@ def _iter_cited_fragments(answer: str) -> list[tuple[str, list[int]]]:
     return out
 
 
-def _by_ref(references: list[object]) -> dict[int, str]:
+def _by_ref(references: Sequence[object]) -> dict[int, str]:
     return {_reference_ref_id(ref, i): _evidence_blob(ref) for i, ref in enumerate(references)}
 
 
@@ -274,3 +269,28 @@ def polarity_issues(
         if len(issues) >= max_issues:
             return issues
     return issues
+
+
+def caution_note(
+    issues: Sequence[NumericIssue],
+    polarity: Sequence[PolarityIssue],
+    *,
+    limit: int = 2,
+) -> str:
+    """把确定性判负写成一句用户可见的尾注（只提示，不改写正文、不阻断）。
+
+    尾注里刻意不写 ``[n]`` 形式，改用"证据 n"——否则尾注自己的方括号会被下游
+    当成新的引用编号，凭空造出一条引用。
+    """
+    parts: list[str] = []
+    for issue in list(issues)[:limit]:
+        refs = "、".join(f"证据 {r}" for r in issue.ref_ids) or "所引证据"
+        parts.append(f"数值 {issue.raw} 未出现在 {refs} 中")
+    remaining = max(0, limit - len(parts))
+    for p_issue in list(polarity)[:remaining]:
+        refs = "、".join(f"证据 {r}" for r in p_issue.ref_ids) or "所引证据"
+        parts.append(f"{refs} 为禁止性规定而回答表述为允许")
+    if not parts:
+        return ""
+    body = "；".join(f"· {p}" for p in parts)
+    return f"\n\n（注：以下内容未能在所引证据中核实，请核对原文：{body}。）"
