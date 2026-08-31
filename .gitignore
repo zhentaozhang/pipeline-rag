@@ -19,12 +19,14 @@ wheels/
 
 # Virtual environments
 .venv/
+.venv*/
 venv/
 ENV/
 env/
 
 # uv
 .uv/
+.uv-cache/
 
 # Environment
 .env
@@ -63,6 +65,10 @@ alembic/versions/__pycache__/
 # Frontend
 frontend/node_modules/
 frontend/dist/
+.next/
+
+# Local benchmark scratch
+.tmpbench/
 
 # Backup files
 *.bak
@@ -73,6 +79,22 @@ frontend/dist/
 
 # AI agent internal state (not for public repo)
 .opencode/
+.agents/
+.claude/
+.workbuddy-ai/
+skills-lock.json
+
+# Playwright MCP debug artifacts (local tooling)
+.playwright-mcp/
+
+# Local documentation drafts
+# 技术演进记录（docs/evolution/*）——有意不进入仓库：详细版留本地磁盘，
+# 远端留痕以 git commit message 为准（每次重要优化在 message 中记录决策要点）
+docs/
 
 # Development-only scripts (keep tracked copies clean)
 check_db.py
+
+# 评测产物：一次性实验输出不入库（体积大、可重跑生成）。
+# 门禁输入（gold set / 标定证据）位于 evals/golden/，必须入库。
+reports/

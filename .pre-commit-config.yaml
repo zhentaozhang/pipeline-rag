@@ -1,8 +1,8 @@
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.5.0
+    rev: v0.15.22
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: [--fix]
       - id: ruff-format
 
@@ -10,14 +10,23 @@ repos:
     hooks:
       - id: mypy
         name: mypy typecheck
-        entry: uv run mypy app/
+        entry: uv run mypy app/ jev_service/
         language: system
         pass_filenames: false
         always_run: true
 
+      # 这些用例已迁到 tests/unit/app/**；旧的 tests/test_*.py 早已不存在，
+      # 原 entry 会让每次 pre-push 以 exit 4 直接失败。
+      #
+      # 覆盖面从"2 个目录"扩到"改动面相关的 4 组"：原配置只覆盖 safety 与熔断器，
+      # 而 90% 的改动落在 api/chat/rag/document——推送前跑一遍这些的冒烟能拦住
+      # 大部分"本地绿、CI 红"。仍用 -x + 秒级用例，不拖慢推送。
       - id: pytest-quick
-        name: pytest quick (safety + core)
-        entry: uv run pytest tests/test_core.py tests/test_safety_input.py tests/test_safety_output.py tests/test_circuit_breaker.py tests/test_tool_registry.py -x --no-header -q
+        name: pytest quick (safety/infra/api/chat smoke)
+        entry: >
+          uv run pytest
+          tests/unit/app/safety tests/unit/app/infra/test_circuit_breaker.py
+          tests/unit/app/api tests/unit/app/chat/test_state_machine.py -x --no-header -q
         language: system
         pass_filenames: false
         always_run: true
