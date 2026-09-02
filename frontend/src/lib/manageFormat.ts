@@ -1,62 +1,28 @@
-import { formatDateTimeValue } from './datetime'
+import { formatCount, formatFileSize } from './format';
+import { formatDateTimeValue } from './datetime';
 
 /**
- * 把后端返回的各种数字 / 空值统一规整成字符串 code。
- *
- * <p>由于当前项目的 MVC 层会把数字写成字符串，
- * 前端在做状态判断时统一走这里，避免 `0 !== "0"` 这种问题。</p>
+ * 后台管理面板的展示工具。
+ * 格式化本体已统一到 lib/format.ts 与 lib/datetime.ts，这里只保留"管理端口径"的薄封装，
+ * 免得 20 多个页面同时改 import。
  */
+
+export { formatCount, formatFileSize };
+
+/** ID 字段统一成字符串：后端有时给数字、有时给字符串，直接比较会漏。 */
 export function normalizeCode(value: unknown): string {
-  return value == null ? '' : String(value);
+  if (value === null || value === undefined) return '';
+  return String(value).trim();
 }
 
-/**
- * 判断某个状态值是否等于目标值。
- */
+/** 两个 code 是否指向同一对象（都转字符串后比较，空值永远不等） */
 export function hasCode(value: unknown, expected: unknown): boolean {
-  return normalizeCode(value) === String(expected);
+  const left = normalizeCode(value);
+  const right = normalizeCode(expected);
+  return Boolean(left) && left === right;
 }
 
-/**
- * 统一格式化日期时间字符串（实现见 lib/datetime.ts）。
- *
- * 管理端口径：空值 "-"、解析失败原样回显、斜杠转横杠。
- */
+/** 管理端时间口径：空值显示 "-"，斜杠换成横杠（与后端时间格式对齐） */
 export function formatDateTime(value: unknown): string {
-  return formatDateTimeValue(value, { fallback: '-', preserveInvalid: true, normalizeSlashes: true });
-}
-
-/**
- * 文件大小格式化。
- */
-export function formatFileSize(value: unknown): string {
-  const size = Number(value || 0);
-  if (!Number.isFinite(size) || size <= 0) {
-    return '-';
-  }
-
-  if (size < 1024) {
-    return `${size} B`;
-  }
-
-  if (size < 1024 * 1024) {
-    return `${(size / 1024).toFixed(1)} KB`;
-  }
-
-  if (size < 1024 * 1024 * 1024) {
-    return `${(size / 1024 / 1024).toFixed(1)} MB`;
-  }
-
-  return `${(size / 1024 / 1024 / 1024).toFixed(1)} GB`;
-}
-
-/**
- * 计数类展示兼容字符串数字。
- */
-export function formatCount(value: unknown): string {
-  const count = Number(value || 0);
-  if (!Number.isFinite(count)) {
-    return '0';
-  }
-  return count.toLocaleString('zh-CN');
+  return formatDateTimeValue(value, { fallback: '-', normalizeSlashes: true });
 }
