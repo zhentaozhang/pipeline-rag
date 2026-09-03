@@ -1,6 +1,5 @@
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
 
 import structlog
 
@@ -36,6 +35,15 @@ async def finalize_stream(
     archive_store,
     session,
 ) -> None:
+    import time as _time
+
+    _step_log: list[str] = []
+
+    def _mark(step: str) -> None:
+        _step_log.append(f"{step}={_time.monotonic() - _finalize_t0:.1f}s")
+
+    _finalize_t0 = _time.monotonic()
+
     if task.sm.state in {ConversationState.EXECUTING}:
         task.sm.transition(ConversationState.FINALIZING)
 
@@ -77,6 +85,7 @@ async def finalize_stream(
             turn_failed=state.turn_failed,
             turn_stopped=state.turn_stopped,
         )
+        _mark("complete_exchange")
 
         if turn_status == 2:
             await memory_service.save(
@@ -85,6 +94,7 @@ async def finalize_stream(
                 answer="".join(state.full_answer),
                 exchange_id=temp_exchange_id,
             )
+            _mark("memory_save")
             await bus.emit(
                 Event(
                     name="memory.saved",
@@ -98,35 +108,86 @@ async def finalize_stream(
             )
     except Exception:
         logger.exception("persist exchange failed")
+    _mark("end")
+    logger.info("finalize step timing", steps=", ".join(_step_log))
 
-    if turn_status == 2 and state.full_answer and session.title == question:
+    # 标题生成改为 Celery 异步执行（体检 B5）：避免流式请求收尾被 LLM 调用阻塞。
+    # 任务内部会用独立 DB session，并二次校验标题未被用户重命名。
+    # 用标量查询取标题，避免 finalize 阶段 ORM 属性访问触发 async IO（MissingGreenlet）
+    if turn_status == 2 and state.full_answer:
+        current_title = await archive_store.get_session_title(conversation_id)
+        if current_title == question:
+            try:
+                from app.chat.tasks import task_generate_session_title
+
+                task_generate_session_title.delay(
+                    conversation_id, question, "".join(state.full_answer)[:1000]
+                )
+            except Exception as title_err:
+                logger.warning(
+                    "session title task dispatch failed",
+                    error=str(title_err),
+                    exc_info=True,
+                )
+
+        # P3 用户事实记忆（Mem0 式）：异步抽取（采样率控制，离线不阻塞收尾）
         try:
-            from app.common.llm_client import get_chat_client
             from app.config import get_settings
-            from app.infra.model_fallback import ModelFallbackManager
 
-            settings = get_settings()
-            if settings.llm.model:
-                fallback = ModelFallbackManager(client=get_chat_client())
-                title_prompt = (
-                    "基于以下对话内容，生成一个简短精准的会话标题（不超过 30 个字），"
-                    "直接输出标题，不要多余内容：\n"
-                    f"用户：{question[:200]}\n助手：{''.join(state.full_answer)[:300]}"
-                )
-                title_resp: Any = await fallback.chat_completion(
-                    model=None,
-                    messages=[{"role": "user", "content": title_prompt}],
-                    max_tokens=64,
-                    temperature=0.3,
-                )
-                title = title_resp.choices[0].message.content.strip().strip('"').strip("'")[:256]
-                if title:
-                    await archive_store.update_session_title(conversation_id, title)
-        except Exception as title_err:
-            logger.warning("session title generation failed", error=str(title_err), exc_info=True)
+            fm_settings = get_settings().fact_memory
+            if fm_settings.enabled:
+                import random as _random
+
+                if _random.random() < fm_settings.extract_sample_rate:
+                    from app.chat.tasks import task_extract_user_facts
+
+                    task_extract_user_facts.delay(
+                        conversation_id,
+                        question,
+                        "".join(state.full_answer)[:2000],
+                        temp_exchange_id,
+                        user_key=getattr(task, "user_key", None),
+                    )
+        except Exception as fact_err:
+            logger.warning(
+                "user facts dispatch failed",
+                error=str(fact_err),
+                exc_info=True,
+            )
 
     if task.tracer:
         await task.tracer.flush()
+
+    # 量化能力 #6：Token/成本落库（放在 trace flush 之后，避免 commit 干扰 flush 事务）
+    try:
+        from app.config import get_settings as _gs
+        from app.db.models.rag_observability import ChatModelUsageTrace
+        from app.observability.cost import estimate_cost
+
+        _cost = estimate_cost(
+            task.model_name,
+            task.prompt_tokens,
+            task.completion_tokens,
+            cache_hit_tokens=0,
+            cache_hit_factor=_gs().llm.cache_hit_price_factor,
+        )
+        db.add(
+            ChatModelUsageTrace(
+                trace_id=str(temp_exchange_id),
+                exchange_id=temp_exchange_id,
+                session_id=conversation_id,
+                model_name=task.model_name,
+                prompt_tokens=task.prompt_tokens,
+                completion_tokens=task.completion_tokens,
+                total_tokens=task.total_tokens,
+                cost_usd=round(_cost, 6),
+                duration_ms=elapsed_total,
+            )
+        )
+        await db.commit()
+    except Exception:
+        logger.warning("usage trace persist failed", exchange_id=temp_exchange_id, exc_info=True)
+    _mark("usage_persist")
 
     try:
         if state.turn_stopped:
@@ -141,6 +202,7 @@ async def finalize_stream(
             task.sm.transition(ConversationState.COMPLETED)
     except Exception:
         logger.exception("state_machine.final_transition_error")
+    _mark("state_transition")
 
     try:
         _event: Event[
