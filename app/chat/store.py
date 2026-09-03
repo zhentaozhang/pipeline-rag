@@ -4,7 +4,7 @@ ConversationArchiveStore — 对话归档存储抽象层
 职责：封装 Exchange/Session 的所有 DB 操作，服务层不再直接操作 DB。
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import asc, delete, desc, func, select, update
@@ -43,6 +43,15 @@ class ConversationArchiveStore:
             await self.db.flush()
             created = True
         return session, created
+
+    async def get_session_title(self, conversation_id: str) -> str:
+        """标量查询会话标题（避免 finalize 阶段 ORM 属性访问触发 async IO）"""
+        result = await self.db.execute(
+            select(ConversationSession.title).where(
+                ConversationSession.conversation_id == conversation_id
+            )
+        )
+        return result.scalar_one_or_none() or ""
 
     async def get_session(self, conversation_id: str) -> ConversationSession | None:
         stmt = select(ConversationSession).where(
@@ -293,7 +302,7 @@ class ConversationArchiveStore:
         task = ChatRuntimeRegistry.get(conversation_id)
         if not task:
             return None
-        elapsed = int((datetime.now() - task.start_time).total_seconds() * 1000)
+        elapsed = int((datetime.now(UTC) - task.start_time).total_seconds() * 1000)
         return {
             "id": task.exchange_id or 0,
             "conversation_id": conversation_id,
