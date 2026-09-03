@@ -4,31 +4,100 @@ ES Navigation Index 写入
 ES 导航索引服务。
 """
 
+from typing import Any
+
 import structlog
 
 from app.common.utils import safe_int
+from app.config import get_settings
 from app.db.models.document import DocumentStructureNode
 from app.infra.es import get_es
 
 logger = structlog.get_logger(__name__)
 
-NAVIGATION_INDEX = "pipeline_rag_navigation_index"
+# B1-4：与 app/infra/es.py 的 NAVIGATION_INDEX 同源（ES_NAVIGATION_INDEX_NAME）
+NAVIGATION_INDEX = get_settings().es.navigation_index_name
 DEFAULT_SEARCH_SIZE = 8
 MAX_SEARCH_SIZE = 20
 SECTION_NODE_TYPE = 0  # DocumentStructureNodeTypeEnum.SECTION
+
+
+class NavigationDocumentIdError(ValueError):
+    """导航索引 documentId 契约错误：必须是内部整数 document_id（Document.id）"""
+
+
+def require_internal_document_id(value: object) -> int:
+    """把 documentId 严格校验为内部整数 ID（> 0），非法值直接抛错。
+
+    历史实现用 safe_int(uuid) == 0 静默兜底，导致写入 documentId=0 的条目每天被
+    reconcile 判成孤儿删除、读取侧 int(uuid) 抛 ValueError 被吞掉。
+    契约统一为"内部整数 document_id"，解析不出就报错，绝不写 0。
+    """
+    if isinstance(value, bool):
+        raise NavigationDocumentIdError(f"invalid documentId: {value!r}")
+    if isinstance(value, int):
+        if value > 0:
+            return value
+        raise NavigationDocumentIdError(f"invalid documentId: {value!r}")
+    if isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    raise NavigationDocumentIdError(
+        f"invalid documentId: {value!r} (expect internal integer document id)"
+    )
+
+
+async def fetch_internal_document_id(doc_id: str) -> int | None:
+    """按外部 doc_id 反查内部整数 document_id；查不到返回 None"""
+    from sqlalchemy import select
+
+    from app.db.models.document import Document
+    from app.db.session import get_session_factory
+
+    sf = get_session_factory()
+    if not sf:
+        return None
+    async with sf() as session:
+        res = await session.execute(select(Document.id).where(Document.doc_id == doc_id))
+        found = res.scalar_one_or_none()
+    return int(found) if found else None
+
+
+async def resolve_internal_document_id(doc_id: str, internal_id: int | None = None) -> int:
+    """解析导航索引 documentId（统一契约：内部整数 Document.id）。
+
+    优先级：调用方显式传入的内部 ID → doc_id 本身是数字 → 用 doc_id 反查数据库。
+    全部失败时抛 NavigationDocumentIdError，绝不返回 0。
+    """
+    if internal_id is not None:
+        return require_internal_document_id(internal_id)
+    try:
+        return require_internal_document_id(doc_id)
+    except NavigationDocumentIdError:
+        found = await fetch_internal_document_id(doc_id)
+        if found is None:
+            raise NavigationDocumentIdError(
+                f"cannot resolve internal document id for doc_id={doc_id!r}"
+            ) from None
+        return found
 
 
 class NavigationIndexer:
     """文档大纲（Navigation）全文索引器"""
 
     async def index_nodes(
-        self, doc_id: str, parse_task_id: str | None, nodes: list[DocumentStructureNode]
+        self,
+        doc_id: str,
+        parse_task_id: str | None,
+        nodes: list[DocumentStructureNode],
+        document_internal_id: int | None = None,
     ) -> int:
         """
         批量写入 Elasticsearch。
+
+        documentId 统一写内部整数 Document.id（document_internal_id 已知时直接传入，
+        避免多一次反查）；解析不出内部 ID 时抛 NavigationDocumentIdError，绝不写 0。
         """
         es = get_es()
-        from typing import Any
 
         # 索引标题节点（node_type == 1 表示 Heading）和章节节点（node_type == 0）
         target_nodes = [
@@ -39,13 +108,20 @@ class NavigationIndexer:
         if not target_nodes:
             return 0
 
+        internal_id = await resolve_internal_document_id(doc_id, document_internal_id)
+
+        # B4-5：整篇重建前先清掉该文档的旧节点。重解析会重新生成
+        # DocumentStructureNode.id，所以 _id=str(node.id) 每次都是新 _id，
+        # 仅靠确定性 _id + bulk overwrite 挡不住累积 —— 必须按 documentId purge。
+        await self._purge_document_nodes(es, internal_id, doc_id)
+
         docs: list[dict[str, Any]] = []
         for node in target_nodes:
             docs.append({"index": {"_index": NAVIGATION_INDEX, "_id": str(node.id)}})
             docs.append(
                 {
                     "nodeId": safe_int(node.id),
-                    "documentId": safe_int(doc_id),
+                    "documentId": internal_id,
                     "parseTaskId": safe_int(parse_task_id),
                     "nodeType": str(node.node_type) if node.node_type is not None else "",
                     "nodeCode": node.node_code or "",
@@ -72,14 +148,43 @@ class NavigationIndexer:
             return len(target_nodes) - len(errors)
         return 0
 
+    async def _purge_document_nodes(self, es: Any, internal_id: int, doc_id: str) -> None:
+        """按 documentId 清空该文档的旧导航节点（重解析/重复上传防膨胀）。
+
+        失败只告警不抛：删除失败最坏是本章节多出重复条目，而中断写入会让整篇
+        章节索引缺失（更糟）；下一次重建会再清一次。
+        """
+        try:
+            await es.delete_by_query(
+                index=NAVIGATION_INDEX,
+                body={"query": {"term": {"documentId": internal_id}}},
+                refresh=True,
+                conflicts="proceed",
+            )
+        except Exception as e:
+            logger.error(
+                "es navigation purge failed",
+                doc_id=doc_id,
+                internal_id=internal_id,
+                error=str(e),
+            )
+            return
+        logger.info("es navigation purged", doc_id=doc_id, internal_id=internal_id)
+
     async def delete_doc(self, doc_id: str) -> None:
-        """删除该文档所有的 Navigation 索引"""
+        """删除该文档所有的 Navigation 索引（documentId 与写入侧同一契约）"""
+        try:
+            internal_id = await resolve_internal_document_id(doc_id)
+        except NavigationDocumentIdError as e:
+            # 解析不出内部 ID 时只能跳过：写 0 会误删 documentId=0 的历史脏数据
+            logger.warning("es navigation delete skipped", doc_id=doc_id, error=str(e))
+            return
         es = get_es()
         await es.delete_by_query(
             index=NAVIGATION_INDEX,
-            body={"query": {"term": {"documentId": int(doc_id)}}},
+            body={"query": {"term": {"documentId": internal_id}}},
         )
-        logger.info("es navigation doc deleted", doc_id=doc_id)
+        logger.info("es navigation doc deleted", doc_id=doc_id, internal_id=internal_id)
 
     async def search_sections(self, doc_id: str, query_text: str, top_k: int = 5) -> list[dict]:
         """
@@ -87,12 +192,17 @@ class NavigationIndexer:
         模拟 ES 文档导航章节搜索
         加权：title^20, sectionPath^15, canonicalPath^5, contentText
         """
+        try:
+            internal_id = await resolve_internal_document_id(doc_id)
+        except NavigationDocumentIdError as e:
+            logger.warning("es navigation search skipped", doc_id=doc_id, error=str(e))
+            return []
         es = get_es()
         body = {
             "query": {
                 "bool": {
                     "must": [
-                        {"term": {"documentId": int(doc_id)}},
+                        {"term": {"documentId": internal_id}},
                         {
                             "multi_match": {
                                 "query": query_text,
