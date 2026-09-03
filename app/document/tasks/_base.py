@@ -4,16 +4,14 @@ Celery 异步任务定义 — 文档处理流水线
 任务链：parse → chunk → vectorize → index → profile（每步独立日志+状态追踪）
 """
 
-import structlog
-
-logger = structlog.get_logger(__name__)
-
 # ── Worker 进程共享事件循环 ────────────────────────────────────────────────
 # Celery prefork 每个子进程一个事件循环，只 stop 不 close，保证连接池中的
 # aiomysql/asyncpg 连接始终绑定到同一个循环，避免 "Future attached to a
 # different loop" 错误。
+import asyncio
 import contextlib
 
+import structlog
 from celery.signals import worker_process_init
 
 from app.celery_app import _ensure_worker_loop, run_async
@@ -27,6 +25,8 @@ from app.common.enums import (
     DocumentTaskStatusEnum,
 )
 
+logger = structlog.get_logger(__name__)
+
 
 # ── Worker 子进程初始化（fork 之后执行）────────────────────────────────────
 @worker_process_init.connect
@@ -37,8 +37,7 @@ def _on_worker_process_init(**kwargs) -> None:
     fork，子进程继承的事件循环 selector fd 无效 → OSError: Bad file descriptor。
     worker_process_init 信号在 fork 之后触发，此时子进程的内存是干净的。
     """
-    from app.db.session import _session_factory as mysql_factory
-    from app.db.session import init_db
+    from app.db.session import get_session_factory, init_db
     from app.infra.es import _es as es_client
     from app.infra.es import init_es
     from app.infra.minio import init_minio
@@ -46,7 +45,7 @@ def _on_worker_process_init(**kwargs) -> None:
     from app.infra.pg import init_pg
 
     _ensure_worker_loop()
-    if mysql_factory is None:
+    if get_session_factory() is None:
         run_async(init_db())
     if pg_factory is None:
         run_async(init_pg())
@@ -54,6 +53,17 @@ def _on_worker_process_init(**kwargs) -> None:
         run_async(init_es())
     # MinIO 客户端是同步的，在子进程中也需要重新初始化
     init_minio()
+
+
+def _safe_dispatch(coro):
+    """安全调度协程：若当前事件循环已在运行则通过 create_task 调度，否则使用 run_async 同步等待"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop and loop.is_running():
+        return loop.create_task(coro)
+    return run_async(coro)
 
 
 def _save_log(
@@ -94,16 +104,17 @@ def _save_log(
             )
             await db.commit()
 
-    run_async(_do())
+    _safe_dispatch(_do())
 
 
 def _get_mysql_session():
     """获取 MySQL async session（pool 已在模块加载时初始化）"""
-    from app.db.session import _session_factory
+    from app.db.session import get_session_factory
 
-    if _session_factory is None:
+    session_factory = get_session_factory()
+    if session_factory is None:
         raise RuntimeError("MySQL session factory not initialized. Call init_db() first.")
-    return _session_factory()
+    return session_factory()
 
 
 def _record_task(doc_id: str, stage: str, task_id: str, status: int = 1) -> None:
@@ -114,7 +125,7 @@ def _record_task(doc_id: str, stage: str, task_id: str, status: int = 1) -> None
             await record_task(db, doc_id, stage, task_id, status)
             await db.commit()
 
-    run_async(_do())
+    _safe_dispatch(_do())
 
 
 def _task_failed(task_self, doc_id: str, stage: int, fail_message: str, exc: Exception) -> None:
@@ -134,6 +145,9 @@ def _task_failed(task_self, doc_id: str, stage: int, fail_message: str, exc: Exc
     with contextlib.suppress(Exception):
         _compensate(doc_id, stage)
     with contextlib.suppress(Exception):
+        # 失败态与 stage 解耦：无论哪一步失败都落 PARSE_FAILED/FAILED，cleanup 与 retry 同口径
+        _update_document_failed(doc_id, f"{fail_message}：{exc}")
+    with contextlib.suppress(Exception):
         _update_task_status(task_self.request.id, DocumentTaskStatusEnum.FAILED.value, str(exc))
     task_self.retry(exc=exc)
 
@@ -146,7 +160,7 @@ def _update_task_status(task_id: str, status: int, error_msg: str | None = None)
             await update_status(db, task_id, status, error_msg)
             await db.commit()
 
-    run_async(_do())
+    _safe_dispatch(_do())
 
 
 # ── 流水线阶段追踪 ──────────────────────────────────────────────────────────
@@ -163,7 +177,7 @@ def _update_pipeline_stage(doc_id: str, stage: int) -> None:
                 update(DocModel).where(DocModel.doc_id == doc_id).values(pipeline_stage=stage)
             )
 
-    run_async(_do())
+    _safe_dispatch(_do())
 
 
 # ── 补偿清理 ─────────────────────────────────────────────────────────────────
@@ -182,125 +196,146 @@ def _infer_stage(task_name: str) -> int | None:
     return TASK_STAGE_MAP.get(task_name)
 
 
-def _previous_stage(stage: int) -> int:
-    mapping = {
-        DocumentTaskStageEnum.CONTENT_PARSE.value: DocumentPipelineStageEnum.INIT.value,
-        DocumentTaskStageEnum.CHUNK_EXECUTE.value: DocumentPipelineStageEnum.PARSED.value,
-        DocumentTaskStageEnum.VECTORIZE.value: DocumentPipelineStageEnum.CHUNKED.value,
-        DocumentTaskStageEnum.STORE_COMPLETE.value: DocumentPipelineStageEnum.VECTORIZED.value,
-    }
-    return mapping.get(stage, DocumentPipelineStageEnum.INIT.value)
+# 失败阶段 → 该阶段「自己写入」的存储。补偿只允许清理这里列出的存储，严禁删上游产物：
+# parse / chunk 的 MySQL 写入都在各自事务内完成（失败即回滚），没有需要补偿的存储。
+_STORE_MYSQL_PARENT_BLOCKS = "mysql_parent_blocks"
+_STORE_MYSQL_CHUNKS = "mysql_chunks"
+_STORE_PG_EMBEDDING = "pg_embedding"
+_STORE_PG_CHUNK = "pg_chunk"
+_STORE_ES_CHUNK = "es_chunk"
+_STORE_NEO4J = "neo4j"
+
+STAGE_COMPENSATION_STORES: dict[int, frozenset[str]] = {
+    DocumentTaskStageEnum.CONTENT_PARSE.value: frozenset(),
+    DocumentTaskStageEnum.CHUNK_EXECUTE.value: frozenset({_STORE_MYSQL_PARENT_BLOCKS}),
+    DocumentTaskStageEnum.VECTORIZE.value: frozenset(
+        {_STORE_MYSQL_CHUNKS, _STORE_PG_EMBEDDING, _STORE_PG_CHUNK}
+    ),
+    DocumentTaskStageEnum.STORE_COMPLETE.value: frozenset({_STORE_ES_CHUNK, _STORE_NEO4J}),
+}
+
+
+def compensation_stores(failed_stage: int | None) -> frozenset[str]:
+    """返回某失败阶段自己写入的存储集合；未知阶段返回空集（不做任何删除）"""
+    if failed_stage is None:
+        return frozenset()
+    return STAGE_COMPENSATION_STORES.get(failed_stage, frozenset())
+
+
+async def _update_document_failed_async(doc_id: str, error_msg: str) -> None:
+    from sqlalchemy import update
+
+    from app.db.models.document import Document as DocModel
+
+    async with _get_mysql_session() as db, db.begin():
+        await db.execute(
+            update(DocModel)
+            .where(DocModel.doc_id == doc_id)
+            .values(
+                parse_status=DocumentParseStatusEnum.PARSE_FAILED.value,
+                pipeline_stage=DocumentPipelineStageEnum.FAILED.value,
+                parse_error_msg=error_msg,
+            )
+        )
 
 
 def _update_document_failed(doc_id: str, error_msg: str) -> None:
-    async def _do():
-        from sqlalchemy import update
+    _safe_dispatch(_update_document_failed_async(doc_id, error_msg))
 
-        from app.db.models.document import Document as DocModel
+
+async def _fetch_document_for_compensation(doc_id: str):
+    """按 doc_id 取文档行（补偿只需要内部 id 与 doc_id）"""
+    from sqlalchemy import select
+
+    from app.db.models.document import Document
+
+    async with _get_mysql_session() as db:
+        return (
+            await db.execute(select(Document).where(Document.doc_id == doc_id))
+        ).scalar_one_or_none()
+
+
+async def _compensate_async(doc_id: str, failed_stage: int | None) -> None:
+    """补偿清理：只清理「该失败阶段自己写入的存储」，不删上游产物（P0-9）。
+
+    失败态（parse_status=PARSE_FAILED / pipeline_stage=FAILED）由
+    _update_document_failed 统一标记，这里不再回退 pipeline_stage —— 否则 parse 失败会被
+    退回 INIT(0)，cleanup 扫不到、retry 又要求 PARSE_FAILED，文档永久卡在"解析中"（P0-10）。
+    """
+    stores = compensation_stores(failed_stage)
+    if not stores:
+        return
+
+    from sqlalchemy import delete
+
+    doc = await _fetch_document_for_compensation(doc_id)
+    if doc is None:
+        logger.warning("compensation skipped: document not found", doc_id=doc_id)
+        return
+
+    # chunk 阶段自己写入的 MySQL 父块（子块在 vectorize 阶段由 _save_mysql_document_chunks 写入）
+    if _STORE_MYSQL_PARENT_BLOCKS in stores:
+        from app.db.models.document import DocumentParentBlock
 
         async with _get_mysql_session() as db, db.begin():
             await db.execute(
-                update(DocModel)
-                .where(DocModel.doc_id == doc_id)
-                .values(
-                    parse_status=DocumentParseStatusEnum.PARSE_FAILED.value,
-                    pipeline_stage=DocumentPipelineStageEnum.FAILED.value,
-                    parse_error_msg=error_msg,
-                )
+                delete(DocumentParentBlock).where(DocumentParentBlock.document_id == doc.id)
             )
 
-    run_async(_do())
+    # vectorize 阶段自己写入的 MySQL chunk 明细
+    if _STORE_MYSQL_CHUNKS in stores:
+        from app.db.models.document import DocumentChunk
+
+        async with _get_mysql_session() as db, db.begin():
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
+
+    # vectorize 阶段自己写入的 PG 向量与 PG chunk 明细
+    if stores & {_STORE_PG_EMBEDDING, _STORE_PG_CHUNK}:
+        from app.infra.pg import transaction as _pg_transaction
+
+        async with _pg_transaction() as conn:
+            if _STORE_PG_EMBEDDING in stores:
+                await conn.execute(
+                    "DELETE FROM pipeline_rag_document_embedding WHERE document_id = $1",
+                    doc.id,
+                )
+            if _STORE_PG_CHUNK in stores:
+                await conn.execute("DELETE FROM document_chunk WHERE doc_id = $1", doc_id)
+
+    # index 阶段自己写入的 ES 正文索引
+    if _STORE_ES_CHUNK in stores:
+        from app.infra.es import CHUNK_INDEX, get_es
+
+        try:
+            es = get_es()
+            await es.delete_by_query(
+                index=CHUNK_INDEX,
+                body={"query": {"term": {"documentId": doc.id}}},
+                refresh=True,
+                ignore_unavailable=True,
+            )
+        except Exception as e:
+            logger.warning("es compensation delete_by_query failed", error=str(e), doc_id=doc_id)
+
+    # index 阶段自己写入的 Neo4j 图谱
+    if _STORE_NEO4J in stores:
+        from app.config import get_settings
+
+        if get_settings().neo4j.enabled:
+            from app.infra.neo4j import get_neo4j
+
+            driver = get_neo4j()
+            if driver:
+                async with driver.session() as session:
+                    await session.run(
+                        "MATCH (n) WHERE n.documentId = $doc_id "
+                        "OR n.docId = $doc_uuid DETACH DELETE n",
+                        doc_id=doc.id,
+                        doc_uuid=doc.doc_id,
+                    )
 
 
 def _compensate(doc_id: str, failed_stage: int | None) -> None:
-    """补偿清理：清除失败步骤及后续步骤的残留数据"""
-    if failed_stage is None:
-        return
-
-    async def _do():
-        from sqlalchemy import delete, select
-
-        from app.db.models.document import Document, DocumentChunk
-
-        # vectorize 及之后 → 删 MySQL chunks + PG 向量
-        if failed_stage >= DocumentTaskStageEnum.VECTORIZE.value:
-            async with _get_mysql_session() as db, db.begin():
-                doc = (
-                    await db.execute(select(Document).where(Document.doc_id == doc_id))
-                ).scalar_one_or_none()
-                if doc:
-                    await db.execute(
-                        delete(DocumentChunk).where(DocumentChunk.document_id == doc.id)
-                    )
-
-            from app.infra.pg import close_pg, init_pg
-            from app.infra.pg import transaction as _pg_transaction
-
-            await init_pg()
-            try:
-                async with _pg_transaction() as conn, _get_mysql_session() as db:
-                    doc = (
-                        await db.execute(select(Document).where(Document.doc_id == doc_id))
-                    ).scalar_one_or_none()
-                    if doc:
-                        await conn.execute(
-                            "DELETE FROM pipeline_rag_document_embedding WHERE document_id = $1",
-                            doc.id,
-                        )
-                        await conn.execute(
-                            "DELETE FROM document_chunk WHERE doc_id = $1",
-                            doc_id,
-                        )
-            finally:
-                await close_pg()
-
-        # index 及之后 → 删 ES + Neo4j
-        if failed_stage >= DocumentTaskStageEnum.STORE_COMPLETE.value:
-            from app.common.utils import safe_int
-            from app.infra.es import close_es, get_es, init_es
-
-            await init_es()
-            try:
-                es = get_es()
-                doc_id_int = safe_int(doc_id, default=0)
-                if doc_id_int:
-                    await es.delete_by_query(
-                        index="document_chunk",
-                        body={"query": {"term": {"documentId": doc_id_int}}},
-                        refresh=True,
-                    )
-            finally:
-                await close_es()
-
-            from app.config import get_settings
-
-            if get_settings().neo4j.enabled:
-                from app.infra.neo4j import close_neo4j, get_neo4j, init_neo4j
-
-                await init_neo4j()
-                try:
-                    async with _get_mysql_session() as db:
-                        doc = (
-                            await db.execute(select(Document).where(Document.doc_id == doc_id))
-                        ).scalar_one_or_none()
-                        if doc:
-                            driver = get_neo4j()
-                            async with driver.session() as session:
-                                await session.run(
-                                    "MATCH (n:DocumentNode {documentId: $doc_id}) DETACH DELETE n",
-                                    doc_id=doc.id,
-                                )
-                finally:
-                    await close_neo4j()
-
-        # 回退 pipeline_stage
-        async with _get_mysql_session() as db, db.begin():
-            from sqlalchemy import update as sa_update
-
-            await db.execute(
-                sa_update(Document)
-                .where(Document.doc_id == doc_id)
-                .values(pipeline_stage=_previous_stage(failed_stage))
-            )
-
-    run_async(_do())
+    """补偿清理：清除失败步骤及后续步骤的残留数据（兼容同步与异步上下文）"""
+    if failed_stage is not None:
+        _safe_dispatch(_compensate_async(doc_id, failed_stage))
