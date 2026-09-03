@@ -124,6 +124,10 @@ class RagRetrievalEngine:
                     timeout=per_sub_timeout,
                 )
             except Exception as e:
+                # 体检 C5：静默降级可见化
+                from app.observability.metrics import DEGRADATION_TOTAL
+
+                DEGRADATION_TOTAL.labels(reason="sub_question_timeout").inc()
                 logger.warning(
                     "子问题检索失败或超时，已自动忽略",
                     sub_question_index=idx + 1,
@@ -161,6 +165,53 @@ class RagRetrievalEngine:
         self._assign_reference_ids(evidence_list)
         context.sub_question_evidence_list = evidence_list
         return context
+
+    async def retrieve_with_correction(
+        self, plan: ExecutionPlan, tracer: Any = None
+    ) -> RagRetrievalContext:
+        """Corrective Retrieval：证据不足时改写查询重查，最多 corrective_retrieval_max_rounds 轮。"""
+        context = await self.retrieve(plan, tracer=tracer)
+        max_rounds = settings.rag.corrective_retrieval_max_rounds
+        if not settings.rag.corrective_retrieval_enabled or max_rounds <= 0:
+            return context
+
+        base_question = (plan.rewritten_question or plan.original_question).strip()
+        corrected = False
+        for _ in range(max_rounds):
+            if not context.is_empty:
+                break
+            rewritten = await self._rewrite_query(base_question)
+            if not rewritten or rewritten == base_question:
+                break
+            corrected = True
+            plan.retrieval_question = rewritten
+            plan.retrieval_sub_questions = [rewritten]
+            context = await self.retrieve(plan, tracer=tracer)
+            context.retrieval_notes.append(
+                f"检索证据不足，已按改写查询重查：{rewritten[:80]}"
+            )
+
+        if corrected:
+            logger.info(
+                "corrective_retrieval_done",
+                retrieval_question=context.retrieval_question[:50],
+                still_empty=context.is_empty,
+                notes=context.retrieval_notes,
+            )
+        return context
+
+    async def _rewrite_query(self, question: str) -> str:
+        """复用查询改写服务，强制改写为更利于检索的形式。"""
+        if not question:
+            return ""
+        try:
+            from app.orchestrator.query_rewriter import ChatQueryRewriteService
+
+            result = await ChatQueryRewriteService().rewrite(question, force=True)
+            return (result.rewritten or "").strip()
+        except Exception as e:
+            logger.warning("corrective_retrieval_rewrite_failed", error=str(e), exc_info=True)
+            return ""
 
     async def _retrieve_one(
         self,
@@ -220,6 +271,24 @@ class RagRetrievalEngine:
         keyword_accepted = next(
             (r.documents for r in channel_results if r.channel_name == "keyword"), []
         )
+
+        # ── 查询自适应 Top-k 截断（调研 P2，默认关）─────────────
+        _adaptive_k_settings = getattr(settings, "adaptive_k", None)
+        if _adaptive_k_settings is not None and _adaptive_k_settings.enabled:
+            from app.rag.adaptive_k import adaptive_truncate
+
+            ak = _adaptive_k_settings
+            vector_accepted = adaptive_truncate(
+                vector_accepted, ak.min_k, ak.max_k, ak.ratio_threshold
+            )
+            keyword_accepted = adaptive_truncate(
+                keyword_accepted, ak.min_k, ak.max_k, ak.ratio_threshold
+            )
+            logger.debug(
+                "adaptive-k truncation",
+                vector=len(vector_accepted),
+                keyword=len(keyword_accepted),
+            )
 
         # ── RRF 融合 ───────────────────────────────────────────
         rrf_started_at = datetime.now(UTC)
@@ -341,6 +410,10 @@ class RagRetrievalEngine:
             try:
                 docs = await asyncio.wait_for(channel_fn(sub_q), timeout=channel_timeout)
             except Exception as e:
+                # 体检 C5：静默降级可见化
+                from app.observability.metrics import DEGRADATION_TOTAL
+
+                DEGRADATION_TOTAL.labels(reason="retrieval_channel_failed").inc()
                 logger.warning(
                     "检索通道失败",
                     sub_question_index=sub_question_index,
@@ -411,7 +484,12 @@ class RagRetrievalEngine:
     def _apply_rerank_filter_and_topk(self, docs: list[Evidence]) -> list[Evidence]:
         min_rerank = settings.rag.rerank_min_score or 0.0
         if min_rerank > 0 and any(e.rerank_score is not None for e in docs):
-            docs = [e for e in docs if (e.rerank_score or 1.0) >= min_rerank]
+            filtered = [e for e in docs if (e.rerank_score or 1.0) >= min_rerank]
+            # 兜底：阈值语义失效（该查询整体低分区间）时保留最高分 top-1，
+            # 避免空证据导致拒答（实证："请假"类查询相关块仅 0.05-0.17）
+            docs = filtered or sorted(
+                docs, key=lambda e: e.rerank_score or 0.0, reverse=True
+            )[:1]
         return docs[: settings.rag.final_top_k]
 
     def _mark_selection(

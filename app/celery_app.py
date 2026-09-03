@@ -1,9 +1,13 @@
+"""Celery 应用构造与 worker 进程的观测初始化/回收。"""
+
 import asyncio
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
 import structlog
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import worker_process_init, worker_process_shutdown
 
 from app.config import get_settings
 
@@ -31,6 +35,26 @@ def make_celery() -> Celery:
                 "task": "document.cleanup_orphans",
                 "schedule": crontab(hour=2, minute=0),
             },
+            # P1-2: 索引对账——清理各存储孤儿文档（与 cleanup 互补：cleanup 补偿状态，reconcile 清理残留）
+            "reconcile-indexes": {
+                "task": "document.reconcile_indexes",
+                "schedule": crontab(hour=3, minute=30),
+            },
+            # P3 事实记忆保留期清理（隐私数据生命周期）
+            "prune-user-facts": {
+                "task": "chat.prune_user_facts",
+                "schedule": crontab(hour=4, minute=30),
+            },
+            # P0-4：僵尸轮次回收——进程崩溃导致停在 RUNNING 的轮次收敛为 FAILED
+            "reap-stuck-turns": {
+                "task": "chat.reap_stuck_turns",
+                "schedule": crontab(minute="*/10"),
+            },
+            # 第三轮 #5：trace 三表保留期清理（004 遗留，retention_days 悬空）
+            "cleanup-traces": {
+                "task": "observability.cleanup_traces",
+                "schedule": crontab(hour=5, minute=0),
+            },
         },
     )
     return app
@@ -56,10 +80,14 @@ def _ensure_worker_loop() -> asyncio.AbstractEventLoop:
     global _worker_loop
     if _worker_loop is None or _worker_loop.is_closed():
         _worker_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(_worker_loop)
     return _worker_loop
 
 
-def run_async(coro: Any) -> Any:
+_T = TypeVar("_T")
+
+
+def run_async(coro: Awaitable[_T]) -> _T:
     """在共享事件循环中运行协程，阻塞等待并返回结果。
 
     复用同一个事件循环，避免连接池 Future 跨循环失效。
@@ -68,3 +96,30 @@ def run_async(coro: Any) -> Any:
     global _worker_loop
     loop = _ensure_worker_loop()
     return loop.run_until_complete(coro)
+
+
+# ── Worker 进程可观测性初始化 ────────────────────────────────────────
+# Celery worker 是独立进程，不经过 FastAPI lifespan，需自行初始化 OTel/Langfuse
+# （默认关：未启用时 init_otel/get_langfuse 均为 no-op）。
+
+
+@worker_process_init.connect
+def _init_worker_observability(**kwargs: Any) -> None:
+    try:
+        from app.observability.otel_setup import init_otel
+
+        init_otel()  # worker 无 FastAPI app，只启用 DB/Redis/HTTPX instrumentation
+    except Exception:
+        logger.warning("worker otel init failed", exc_info=True)
+
+
+@worker_process_shutdown.connect
+def _shutdown_worker_observability(**kwargs: Any) -> None:
+    try:
+        from app.observability.langfuse_client import shutdown_langfuse
+        from app.observability.otel_setup import shutdown_otel
+
+        shutdown_otel()
+        shutdown_langfuse()
+    except Exception:
+        logger.warning("worker observability shutdown failed", exc_info=True)

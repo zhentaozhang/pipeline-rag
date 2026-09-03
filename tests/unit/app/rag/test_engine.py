@@ -306,7 +306,13 @@ class TestMaybeRerank:
 
     @pytest.mark.asyncio
     async def test_success_marks_rerank_channel(self, monkeypatch):
-        monkeypatch.setattr(engine_module, "settings", make_settings(rerank=dict(enabled=True)))
+        # rank-1 守卫（默认开）会把"被降级的原榜首"按分差回捞，和本用例要验证的
+        # "重排后的顺序生效"直接冲突。这里显式关掉，只测重排本身。
+        monkeypatch.setattr(
+            engine_module,
+            "settings",
+            make_settings(rerank=dict(enabled=True), rag=dict(rerank_rank1_guard_enabled=False)),
+        )
         docs = [make_evidence(chunk_id="a"), make_evidence(chunk_id="b")]
 
         class FakeReranker:

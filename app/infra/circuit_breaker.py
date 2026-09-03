@@ -13,7 +13,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import structlog
 
@@ -99,15 +99,6 @@ class CircuitBreaker:
         allowed = await self._should_allow()
         if not allowed:
             CIRCUIT_CALL_TOTAL.labels(service=self.name, result="rejected").inc()
-            if self._config.graceful_degradation and self._config.fallback:
-                start = time.monotonic()
-                await self._config.fallback()
-                self._start_time = start
-                CIRCUIT_DURATION.labels(service=self.name, result="fallback").observe(
-                    time.monotonic() - start
-                )
-                CIRCUIT_CALL_TOTAL.labels(service=self.name, result="fallback").inc()
-                return self
             msg = f"{self.name} service is unavailable (circuit open)"
             from app.safety.exceptions import CircuitBreakerException
 
@@ -115,14 +106,89 @@ class CircuitBreaker:
         self._start_time = time.monotonic()
         return self
 
+    async def call(
+        self,
+        func: Any,
+        *args: Any,
+        fallback: Any | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """执行受保护的异步调用。熔断开启时优先执行 fallback 替代主体。"""
+        effective_fallback = fallback or self._config.fallback
+        allowed = await self._should_allow()
+        if not allowed:
+            CIRCUIT_CALL_TOTAL.labels(service=self.name, result="rejected").inc()
+            if self._config.graceful_degradation and effective_fallback:
+                start = time.monotonic()
+                CIRCUIT_CALL_TOTAL.labels(service=self.name, result="fallback").inc()
+                res = await effective_fallback(*args, **kwargs)
+                CIRCUIT_DURATION.labels(service=self.name, result="fallback").observe(
+                    time.monotonic() - start
+                )
+                return res
+            msg = f"{self.name} service is unavailable (circuit open)"
+            from app.safety.exceptions import CircuitBreakerException
+
+            raise CircuitBreakerException(50301, msg)
+
+        start = time.monotonic()
+        try:
+            res = await func(*args, **kwargs)
+            elapsed = time.monotonic() - start
+            CIRCUIT_CALL_TOTAL.labels(service=self.name, result="success").inc()
+            CIRCUIT_DURATION.labels(service=self.name, result="success").observe(elapsed)
+            await self.record_success()
+            return res
+        except asyncio.CancelledError:
+            # P0-8: 取消不是依赖故障——不计失败、不触发 fallback 替代，只记观测指标后透传
+            CIRCUIT_CALL_TOTAL.labels(service=self.name, result="cancelled").inc()
+            CIRCUIT_DURATION.labels(service=self.name, result="cancelled").observe(
+                time.monotonic() - start
+            )
+            raise
+        except Exception as exc:
+            elapsed = time.monotonic() - start
+            if isinstance(exc, asyncio.TimeoutError):
+                CIRCUIT_CALL_TOTAL.labels(service=self.name, result="timeout").inc()
+                CIRCUIT_DURATION.labels(service=self.name, result="timeout").observe(elapsed)
+            else:
+                CIRCUIT_CALL_TOTAL.labels(service=self.name, result="failure").inc()
+                CIRCUIT_DURATION.labels(service=self.name, result="failure").observe(elapsed)
+            await self.record_failure()
+            if self._config.graceful_degradation and effective_fallback:
+                f_start = time.monotonic()
+                CIRCUIT_CALL_TOTAL.labels(service=self.name, result="fallback").inc()
+                res = await effective_fallback(*args, **kwargs)
+                CIRCUIT_DURATION.labels(service=self.name, result="fallback").observe(
+                    time.monotonic() - f_start
+                )
+                return res
+            raise
+
     async def __aexit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: Any,
-    ) -> bool:
+    ) -> Literal[False]:
+        """恒返回 False：熔断器只记录成败，绝不吞掉异常。
+
+        返回类型标注为 ``Literal[False]``（而非 ``bool``）让 mypy 明确知道异常
+        不会被抑制，从而 ``async with breaker: return ...`` 这类写法不会被误报
+        "Missing return statement"。
+
+        失败归因（P0-8）：``asyncio.CancelledError`` 是取消而非依赖故障——既不计失败
+        也不计成功；超时仍计失败（它是真实的依赖故障）。
+        """
         elapsed = time.monotonic() - getattr(self, "_start_time", time.monotonic())
         if exc_type is not None:
+            if issubclass(exc_type, asyncio.CancelledError):
+                # P0-8: 3.11+ CancelledError 继承 BaseException，此前落进下面的 failure 分支
+                # ⇒ 用户取消/任务撤销被当成依赖故障推进熔断（JEV 5 次即 OPEN 30s，语义判定
+                # 全跳过）。取消既不计失败也不计成功，只单独计数以便观测。
+                CIRCUIT_CALL_TOTAL.labels(service=self.name, result="cancelled").inc()
+                CIRCUIT_DURATION.labels(service=self.name, result="cancelled").observe(elapsed)
+                return False  # 取消不计失败也不计成功，直接透传异常
             if issubclass(exc_type, asyncio.TimeoutError):
                 CIRCUIT_CALL_TOTAL.labels(service=self.name, result="timeout").inc()
                 CIRCUIT_DURATION.labels(service=self.name, result="timeout").observe(elapsed)
@@ -175,6 +241,15 @@ class CircuitBreaker:
         CIRCUIT_STATE.labels(service=self.name).set(_state_value("closed"))
         logger.info("circuit_breaker_closed", service=self.name)
 
+    def reset(self) -> None:
+        """复位到 CLOSED 并清零计数（运维手动复位 / 测试隔离用，不改配置）。"""
+        self._state = CircuitState.CLOSED
+        self._failure_count = 0
+        self._success_count = 0
+        self._half_open_allowed_count = 0
+        self._last_failure_time = 0.0
+        self._start_time = 0.0
+
 
 class CircuitBreakerRegistry:
     """全局熔断器注册表"""
@@ -203,5 +278,11 @@ class CircuitBreakerRegistry:
 
     @classmethod
     def reset_all(cls) -> None:
-        """重置所有熔断器（用于测试）"""
-        cls._breakers.clear()
+        """就地复位所有熔断器（用于测试）。
+
+        注意：**不能** `clear()` 字典 —— 各模块在 import 时就持有 breaker 对象引用
+        （例如 ``app/rag/channels/keyword.py`` 的 ``_pg_fallback_breaker``），
+        清空注册表只会让这些引用变成"没人管的 OPEN 对象"，测试间继续互相污染。
+        """
+        for breaker in list(cls._breakers.values()):
+            breaker.reset()

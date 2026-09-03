@@ -1,3 +1,5 @@
+"""Elasticsearch 索引服务：文档导航索引与知识路由索引。"""
+
 from typing import Any
 
 import structlog
@@ -11,13 +13,24 @@ class ElasticsearchDocumentNavigationIndexService:
     """文档导航结构索引服务"""
 
     async def delete_document(self, doc_id: str) -> None:
-        """删除指定文档的所有章节索引"""
+        """删除指定文档的所有章节索引（documentId 与写入侧同一契约：内部整数 ID）"""
+        # 懒导入避免 infra → document 的模块级依赖
+        from app.document.navigation_indexer import (
+            NavigationDocumentIdError,
+            resolve_internal_document_id,
+        )
+
+        try:
+            internal_id = await resolve_internal_document_id(doc_id)
+        except NavigationDocumentIdError as e:
+            logger.warning("es navigation delete skipped", doc_id=doc_id, error=str(e))
+            return
         es = get_es()
         try:
             async with get_es_breaker():
                 await es.delete_by_query(
                     index=NAVIGATION_INDEX,
-                    body={"query": {"bool": {"filter": [{"term": {"documentId": int(doc_id)}}]}}},
+                    body={"query": {"bool": {"filter": [{"term": {"documentId": internal_id}}]}}},
                 )
         except Exception as e:
             logger.error(
@@ -36,8 +49,19 @@ class ElasticsearchDocumentNavigationIndexService:
         """
         if not query_texts:
             return []
+        # 懒导入避免 infra → document 的模块级依赖
+        from app.document.navigation_indexer import (
+            NavigationDocumentIdError,
+            resolve_internal_document_id,
+        )
+
+        try:
+            internal_id = await resolve_internal_document_id(doc_id)
+        except NavigationDocumentIdError as e:
+            logger.warning("es navigation search skipped", doc_id=doc_id, error=str(e))
+            return []
         es = get_es()
-        should_clauses = []
+        should_clauses: list[dict[str, Any]] = []
         for qt in query_texts:
             should_clauses.append({"match_phrase": {"title": {"query": qt, "boost": 20.0}}})
             should_clauses.append({"match_phrase": {"sectionPath": {"query": qt, "boost": 15.0}}})
@@ -50,11 +74,11 @@ class ElasticsearchDocumentNavigationIndexService:
                     }
                 }
             )
-        body = {
+        body: dict[str, Any] = {
             "query": {
                 "bool": {
                     "filter": [
-                        {"term": {"documentId": int(doc_id)}},
+                        {"term": {"documentId": internal_id}},
                         {"term": {"nodeType": "1"}},
                     ],
                     "should": should_clauses,
@@ -130,7 +154,23 @@ class ElasticsearchKnowledgeRouteIndexService:
         删除指定文档的所有路由快照。
         删除知识路由索引：按 entityType=document + documentId 过滤。
         """
+        from app.common.utils import safe_int
         from app.infra.route_indexer import ROUTE_INDEX as _RI
+
+        doc_internal_id = safe_int(doc_id, default=0)
+        if not doc_internal_id:
+            from sqlalchemy import select
+
+            from app.db.models.document import Document
+            from app.db.session import get_session_factory
+
+            sf = get_session_factory()
+            if sf:
+                async with sf() as session:
+                    res = await session.execute(
+                        select(Document.id).where(Document.doc_id == doc_id)
+                    )
+                    doc_internal_id = res.scalar_one_or_none() or 0
 
         es = get_es()
         try:
@@ -142,7 +182,7 @@ class ElasticsearchKnowledgeRouteIndexService:
                             "bool": {
                                 "filter": [
                                     {"term": {"entityType": "DOCUMENT"}},
-                                    {"term": {"documentId": int(doc_id)}},
+                                    {"term": {"documentId": doc_internal_id}},
                                 ]
                             }
                         }
