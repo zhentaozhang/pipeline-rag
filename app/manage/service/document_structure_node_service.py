@@ -5,13 +5,13 @@
 
 from __future__ import annotations
 
-import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.text import normalize_entity_name
 from app.common.utils import safe_int
 from app.config import get_settings
 from app.document.structure.models import DocumentStructureNodeCandidate as StructureNodeCandidate
@@ -31,10 +31,8 @@ _NODE_TYPE_MAP = {
 }
 
 
-def _normalize(text: str | None) -> str:
-    if not text:
-        return ""
-    return re.sub(r"[\s>`*#_\-]+", "", text).lower()
+# 与 app/rag/graph/*_graph_service.py 共用同一份归一化实现
+_normalize = normalize_entity_name
 
 
 def _safe_text(text: str | None) -> str:
@@ -50,7 +48,9 @@ async def save_nodes(
     if not nodes:
         return
 
-    logger.info(f"saving structure nodes for doc_id={doc_id}, count={len(nodes)}")
+    logger.info("saving structure nodes", doc_id=doc_id, count=len(nodes))
+
+    from sqlalchemy import delete
 
     from app.db.models.document import Document as Doc
     from app.db.models.document import DocumentStructureNode as Node
@@ -61,6 +61,9 @@ async def save_nodes(
     if doc_internal_id is None:
         logger.error("document not found for saving structure nodes", doc_id=doc_id)
         return
+
+    # 先清理该文档原有的旧结构树节点，确保幂等，杜绝重试导致节点累加
+    await db.execute(delete(Node).where(Node.document_id == doc_internal_id))
 
     id_map: dict[int, int] = {}
     for node in nodes:
@@ -103,11 +106,11 @@ async def save_nodes(
         await db.flush()
         logger.info("mysql save nodes success", doc_id=doc_id, count=len(db_entities))
     except Exception as e:
-        logger.error("failed to save nodes to mysql", error=str(e))
-        return
+        logger.error("failed to save nodes to mysql", error=str(e), exc_info=True)
+        raise
 
     if get_settings().neo4j.enabled:
-        await _sync_to_neo4j(doc_id, db_entities)
+        await _sync_to_neo4j(doc_id, db_entities, doc_internal_id=doc_internal_id)
     else:
         logger.info("neo4j sync skipped (disabled by config)", doc_id=doc_id)
 
@@ -115,326 +118,342 @@ async def save_nodes(
 
     nav_indexer = NavigationIndexer()
     try:
-        await nav_indexer.index_nodes(doc_id, parse_task_id, db_entities)
+        await nav_indexer.index_nodes(
+            doc_id, parse_task_id, db_entities, document_internal_id=doc_internal_id
+        )
     except Exception as e:
         logger.error("failed to sync nodes to navigation index", error=str(e))
 
 
-async def _sync_to_neo4j(doc_id: str, db_nodes: list[DocumentStructureNode]) -> None:
-    """
-    同步节点和关系到 Neo4j。
-    Neo4j 图结构投影同步：
-    - Document 节点 + documentName + parseTaskId + currentVersion
-    - Section 节点: 所有字段 + parseTaskId + normalizedTitle + normalizedPath
-    - Item 节点: 所有字段 + parseTaskId + normalizedTitle
-    - Document -[:HAS_SECTION]-> Section; Section -[:BELONGS_TO_DOCUMENT]-> Document
-    - Section -[:HAS_CHILD]-> Section
-    - Section -[:HAS_ITEM]-> Item; Item -[:BELONGS_TO_SECTION]-> Section
-    - NEXT_SIBLING / PREV_SIBLING (Section); NEXT_ITEM / PREV_ITEM (Item)
-    """
-    driver = get_neo4j()
-    get_settings()
-
-    document_name = ""
+async def _fetch_document_name(doc_id: str) -> str:
+    """读取文档名用于 Neo4j 展示属性；失败返回空串。"""
     try:
         from app.db.models.document import Document as DocModel
-        from app.db.session import _session_factory as async_session_maker
+        from app.db.session import get_session_factory
 
-        async with async_session_maker() as db:
-            stmt = select(DocModel.document_name).where(DocModel.doc_id == doc_id)
-            res = await db.execute(stmt)
+        sf = get_session_factory()
+        if sf is None:
+            return ""
+        async with sf() as db:
+            res = await db.execute(select(DocModel.document_name).where(DocModel.doc_id == doc_id))
             row = res.scalar_one_or_none()
-            if row:
-                document_name = _safe_text(row)
+            return _safe_text(row) if row else ""
     except Exception as e:
         logger.warning("failed to fetch document name", doc_id=doc_id, error=str(e))
+        return ""
 
-    db_doc_id = safe_int(doc_id)
+
+def _parse_task_value(db_nodes: list[DocumentStructureNode]) -> int:
+    """取解析任务 ID（Neo4j 里是整型属性），取不到记 0。"""
+    if not db_nodes or not db_nodes[0].parse_task_id:
+        return 0
+    raw_task_id = db_nodes[0].parse_task_id
+    parsed = safe_int(raw_task_id, default=None) if raw_task_id is not None else None
+    return parsed if parsed is not None else 0
+
+
+async def _delete_document_graph(session: Any, db_doc_id: Any, doc_id: str) -> None:
+    """清掉该文档已有的 Document / Section / Item 节点（幂等重建）。"""
+    await session.run(
+        """
+            MATCH (n)
+            WHERE (n:Document OR n:Section OR n:Item) AND (n.documentId = $documentId OR n.docId = $docId)
+            DETACH DELETE n
+        """,
+        documentId=db_doc_id,
+        docId=doc_id,
+    )
+
+
+async def _create_document_node(
+    session: Any, db_doc_id: Any, doc_id: str, document_name: str, parse_task_val: int
+) -> None:
+    """创建 Document 节点（含 parseTaskId + currentVersion + docId）。"""
+    await session.run(
+        """
+            CREATE (d:Document {
+              documentId: $documentId,
+              docId: $docId,
+              documentName: $documentName,
+              parseTaskId: $parseTaskId,
+              currentVersion: $parseTaskId
+            })
+        """,
+        documentId=db_doc_id,
+        docId=doc_id,
+        documentName=document_name,
+        parseTaskId=parse_task_val,
+    )
+
+
+async def _create_section_node(
+    session: Any, n: DocumentStructureNode, db_doc_id: Any, doc_id: str, parse_task_val: int
+) -> None:
+    """创建 Section 节点（node_type=1）。"""
+    await session.run(
+        """
+            CREATE (s:Section {
+              nodeId: $nodeId,
+              documentId: $documentId,
+              docId: $docId,
+              parseTaskId: $parseTaskId,
+              nodeNo: $nodeNo,
+              depth: $depth,
+              parentNodeId: $parentNodeId,
+              prevSiblingNodeId: $prevSiblingNodeId,
+              nextSiblingNodeId: $nextSiblingNodeId,
+              nodeCode: $nodeCode,
+              title: $title,
+              anchorText: $anchorText,
+              sectionPath: $sectionPath,
+              canonicalPath: $canonicalPath,
+              contentText: $contentText,
+              normalizedTitle: $normalizedTitle,
+              normalizedPath: $normalizedPath
+            })
+        """,
+        {
+            "nodeId": n.id,
+            "documentId": db_doc_id,
+            "docId": doc_id,
+            "parseTaskId": parse_task_val,
+            "nodeNo": n.node_no or 0,
+            "depth": n.depth or 0,
+            "parentNodeId": n.parent_node_id,
+            "prevSiblingNodeId": n.prev_sibling_node_id,
+            "nextSiblingNodeId": n.next_sibling_node_id,
+            "nodeCode": _safe_text(n.node_code),
+            "title": _safe_text(n.title),
+            "anchorText": _safe_text(n.anchor_text),
+            "sectionPath": _safe_text(n.section_path),
+            "canonicalPath": _safe_text(n.canonical_path),
+            "contentText": _safe_text(n.content_text),
+            "normalizedTitle": _normalize(n.title),
+            "normalizedPath": _normalize(n.section_path),
+        },
+    )
+
+
+async def _create_item_node(
+    session: Any, n: DocumentStructureNode, db_doc_id: Any, doc_id: str, parse_task_val: int
+) -> None:
+    """创建 Item 节点（STEP / LIST_ITEM）。"""
+    item_node_type = "STEP" if n.node_type == 3 else "LIST_ITEM"
+    await session.run(
+        """
+            CREATE (i:Item {
+              nodeId: $nodeId,
+              documentId: $documentId,
+              docId: $docId,
+              parseTaskId: $parseTaskId,
+              nodeNo: $nodeNo,
+              nodeType: $nodeType,
+              depth: $depth,
+              sectionNodeId: $sectionNodeId,
+              prevSiblingNodeId: $prevSiblingNodeId,
+              nextSiblingNodeId: $nextSiblingNodeId,
+              title: $title,
+              anchorText: $anchorText,
+              sectionPath: $sectionPath,
+              canonicalPath: $canonicalPath,
+              contentText: $contentText,
+              itemIndex: $itemIndex,
+              normalizedTitle: $normalizedTitle
+            })
+        """,
+        {
+            "nodeId": n.id,
+            "documentId": db_doc_id,
+            "docId": doc_id,
+            "parseTaskId": parse_task_val,
+            "nodeNo": n.node_no or 0,
+            "nodeType": item_node_type,
+            "depth": n.depth or 0,
+            "sectionNodeId": n.parent_node_id,
+            "prevSiblingNodeId": n.prev_sibling_node_id,
+            "nextSiblingNodeId": n.next_sibling_node_id,
+            "title": _safe_text(n.title),
+            "anchorText": _safe_text(n.anchor_text),
+            "sectionPath": _safe_text(n.section_path),
+            "canonicalPath": _safe_text(n.canonical_path),
+            "contentText": _safe_text(n.content_text),
+            "itemIndex": n.item_index,
+            "normalizedTitle": _normalize(n.title),
+        },
+    )
+
+
+async def _create_structure_nodes(
+    session: Any,
+    db_nodes: list[DocumentStructureNode],
+    db_doc_id: Any,
+    doc_id: str,
+    parse_task_val: int,
+) -> None:
+    """按 node_type 逐个投影 Section / Item 节点（DOCUMENT 类型已在步骤 2 建好）。"""
+    for n in db_nodes:
+        if n.id is None or n.node_type == 0:
+            continue
+        if n.node_type == 1:
+            await _create_section_node(session, n, db_doc_id, doc_id, parse_task_val)
+        else:
+            await _create_item_node(session, n, db_doc_id, doc_id, parse_task_val)
+
+
+async def _create_section_relations(session: Any, n: DocumentStructureNode, db_doc_id: Any) -> None:
+    """Section 的父子边与兄弟边。"""
+    if n.parent_node_id is None:
+        await session.run(
+            """
+                MATCH (d:Document {documentId: $documentId}),
+                      (s:Section {documentId: $documentId, nodeId: $nodeId})
+                MERGE (d)-[:HAS_SECTION]->(s)
+                MERGE (s)-[:BELONGS_TO_DOCUMENT]->(d)
+            """,
+            documentId=db_doc_id,
+            nodeId=n.id,
+        )
+    else:
+        await session.run(
+            """
+                MATCH (p:Section {documentId: $documentId, nodeId: $parentNodeId}),
+                      (s:Section {documentId: $documentId, nodeId: $nodeId})
+                MERGE (p)-[:HAS_CHILD]->(s)
+            """,
+            documentId=db_doc_id,
+            parentNodeId=n.parent_node_id,
+            nodeId=n.id,
+        )
+
+    if n.next_sibling_node_id is not None:
+        await session.run(
+            """
+                MATCH (a:Section {documentId: $documentId, nodeId: $nodeId}),
+                      (b:Section {documentId: $documentId, nodeId: $nextNodeId})
+                MERGE (a)-[:NEXT_SIBLING]->(b)
+                MERGE (b)-[:PREV_SIBLING]->(a)
+            """,
+            documentId=db_doc_id,
+            nodeId=n.id,
+            nextNodeId=n.next_sibling_node_id,
+        )
+    elif n.prev_sibling_node_id is not None:
+        await session.run(
+            """
+                MATCH (a:Section {documentId: $documentId, nodeId: $prevNodeId}),
+                      (b:Section {documentId: $documentId, nodeId: $nodeId})
+                MERGE (a)-[:NEXT_SIBLING]->(b)
+                MERGE (b)-[:PREV_SIBLING]->(a)
+            """,
+            documentId=db_doc_id,
+            prevNodeId=n.prev_sibling_node_id,
+            nodeId=n.id,
+        )
+
+
+async def _create_item_relations(session: Any, n: DocumentStructureNode, db_doc_id: Any) -> None:
+    """Item 的所属边与兄弟边。"""
+    await session.run(
+        """
+            MATCH (s:Section {documentId: $documentId, nodeId: $sectionNodeId}),
+                  (i:Item {documentId: $documentId, nodeId: $nodeId})
+            MERGE (s)-[:HAS_ITEM]->(i)
+            MERGE (i)-[:BELONGS_TO_SECTION]->(s)
+        """,
+        documentId=db_doc_id,
+        sectionNodeId=n.parent_node_id,
+        nodeId=n.id,
+    )
+
+    if n.next_sibling_node_id is not None:
+        await session.run(
+            """
+                MATCH (a:Item {documentId: $documentId, nodeId: $nodeId}),
+                      (b:Item {documentId: $documentId, nodeId: $nextNodeId})
+                MERGE (a)-[:NEXT_ITEM]->(b)
+                MERGE (b)-[:PREV_ITEM]->(a)
+            """,
+            documentId=db_doc_id,
+            nodeId=n.id,
+            nextNodeId=n.next_sibling_node_id,
+        )
+    elif n.prev_sibling_node_id is not None:
+        await session.run(
+            """
+                MATCH (a:Item {documentId: $documentId, nodeId: $prevNodeId}),
+                      (b:Item {documentId: $documentId, nodeId: $nodeId})
+                MERGE (a)-[:NEXT_ITEM]->(b)
+                MERGE (b)-[:PREV_ITEM]->(a)
+            """,
+            documentId=db_doc_id,
+            prevNodeId=n.prev_sibling_node_id,
+            nodeId=n.id,
+        )
+
+
+async def _create_relations(
+    session: Any, db_nodes: list[DocumentStructureNode], db_doc_id: Any
+) -> None:
+    """建 Document→Section、Section→Section、Section→Item 及各层兄弟边。"""
+    for n in db_nodes:
+        if n.id is None or n.node_type == 0:
+            continue
+        if n.node_type == 1:
+            await _create_section_relations(session, n, db_doc_id)
+        else:
+            await _create_item_relations(session, n, db_doc_id)
+
+
+_NEO4J_INDEX_CQL = (
+    "CREATE INDEX document_document_id IF NOT EXISTS FOR (d:Document) ON (d.documentId)",
+    "CREATE INDEX section_node_id IF NOT EXISTS FOR (s:Section) ON (s.nodeId)",
+    "CREATE INDEX section_document_id IF NOT EXISTS FOR (s:Section) ON (s.documentId)",
+    "CREATE INDEX section_document_node_id"
+    " IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.nodeId)",
+    "CREATE INDEX section_node_code IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.nodeCode)",
+    "CREATE INDEX section_title IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.normalizedTitle)",
+    "CREATE INDEX item_node_id IF NOT EXISTS FOR (i:Item) ON (i.nodeId)",
+    "CREATE INDEX item_document_node_id IF NOT EXISTS FOR (i:Item) ON (i.documentId, i.nodeId)",
+    "CREATE INDEX item_index IF NOT EXISTS FOR (i:Item) ON (i.documentId, i.sectionPath, i.itemIndex)",
+)
+
+
+async def _create_indexes(session: Any) -> None:
+    """建查询用的索引；失败只告警，不影响节点同步。"""
+    try:
+        for cql in _NEO4J_INDEX_CQL:
+            await session.run(cql)
+    except Exception as index_err:
+        logger.warning("neo4j index creation failed", error=str(index_err))
+
+
+async def _sync_to_neo4j(
+    doc_id: str,
+    db_nodes: list[DocumentStructureNode],
+    doc_internal_id: int | None = None,
+) -> None:
+    """同步节点和关系到 Neo4j（Document / Section / Item 及其层级与兄弟边）。"""
+    driver = get_neo4j()
+    document_name = await _fetch_document_name(doc_id)
+
+    # 优先使用真实内部整数 ID，绝不能对 UUID doc_id 执行 safe_int 导致归零
+    db_doc_id = (
+        doc_internal_id
+        or (db_nodes[0].document_id if db_nodes and db_nodes[0].document_id else None)
+        or safe_int(doc_id, default=0)
+    )
+    parse_task_val = _parse_task_value(db_nodes)
 
     try:
         async with driver.session() as session:
-            # 1. 删除已存在的文档图谱
-            await session.run(
-                """
-                    MATCH (n)
-                    WHERE (n:Document OR n:Section OR n:Item) AND n.documentId = $documentId
-                    DETACH DELETE n
-                """,
-                documentId=db_doc_id,
-            )
-
-            # 2. 创建 Document 节点 (含 parseTaskId + currentVersion)
-            parse_task_val = 0
-            if db_nodes and db_nodes[0].parse_task_id:
-                try:
-                    parse_task_val = int(db_nodes[0].parse_task_id)
-                except (ValueError, TypeError):
-                    parse_task_val = db_nodes[0].parse_task_id
-            await session.run(
-                """
-                    CREATE (d:Document {
-                      documentId: $documentId,
-                      documentName: $documentName,
-                      parseTaskId: $parseTaskId,
-                      currentVersion: $parseTaskId
-                    })
-                """,
-                documentId=db_doc_id,
-                documentName=document_name,
-                parseTaskId=parse_task_val,
-            )
-
-            # 3. 创建 Section / Item 节点 (跳过 DOCUMENT 类型节点)
-            #    _NODE_TYPE_MAP: document=0, section=1, list_item=2, step=3
-            for n in db_nodes:
-                if n.id is None:
-                    continue
-                if n.node_type == 0:
-                    # DOCUMENT type — 不投影到 Neo4j (已在步骤2创建)
-                    continue
-                if n.node_type == 1:
-                    # Section 节点 (含 parseTaskId)
-                    await session.run(
-                        """
-                            CREATE (s:Section {
-                              nodeId: $nodeId,
-                              documentId: $documentId,
-                              parseTaskId: $parseTaskId,
-                              nodeNo: $nodeNo,
-                              depth: $depth,
-                              parentNodeId: $parentNodeId,
-                              prevSiblingNodeId: $prevSiblingNodeId,
-                              nextSiblingNodeId: $nextSiblingNodeId,
-                              nodeCode: $nodeCode,
-                              title: $title,
-                              anchorText: $anchorText,
-                              sectionPath: $sectionPath,
-                              canonicalPath: $canonicalPath,
-                              contentText: $contentText,
-                              normalizedTitle: $normalizedTitle,
-                              normalizedPath: $normalizedPath
-                            })
-                        """,
-                        {
-                            "nodeId": n.id,
-                            "documentId": db_doc_id,
-                            "parseTaskId": parse_task_val,
-                            "nodeNo": n.node_no or 0,
-                            "depth": n.depth or 0,
-                            "parentNodeId": n.parent_node_id,
-                            "prevSiblingNodeId": n.prev_sibling_node_id,
-                            "nextSiblingNodeId": n.next_sibling_node_id,
-                            "nodeCode": _safe_text(n.node_code),
-                            "title": _safe_text(n.title),
-                            "anchorText": _safe_text(n.anchor_text),
-                            "sectionPath": _safe_text(n.section_path),
-                            "canonicalPath": _safe_text(n.canonical_path),
-                            "contentText": _safe_text(n.content_text),
-                            "normalizedTitle": _normalize(n.title),
-                            "normalizedPath": _normalize(n.section_path),
-                        },
-                    )
-                else:
-                    # Item 节点 (STEP / LIST_ITEM，含 parseTaskId + depth)
-                    item_node_type = "STEP" if n.node_type == 3 else "LIST_ITEM"
-                    await session.run(
-                        """
-                            CREATE (i:Item {
-                              nodeId: $nodeId,
-                              documentId: $documentId,
-                              parseTaskId: $parseTaskId,
-                              nodeNo: $nodeNo,
-                              nodeType: $nodeType,
-                              depth: $depth,
-                              sectionNodeId: $sectionNodeId,
-                              prevSiblingNodeId: $prevSiblingNodeId,
-                              nextSiblingNodeId: $nextSiblingNodeId,
-                              title: $title,
-                              anchorText: $anchorText,
-                              sectionPath: $sectionPath,
-                              canonicalPath: $canonicalPath,
-                              contentText: $contentText,
-                              itemIndex: $itemIndex,
-                              normalizedTitle: $normalizedTitle
-                            })
-                        """,
-                        {
-                            "nodeId": n.id,
-                            "documentId": db_doc_id,
-                            "parseTaskId": parse_task_val,
-                            "nodeNo": n.node_no or 0,
-                            "nodeType": item_node_type,
-                            "depth": n.depth or 0,
-                            "sectionNodeId": n.parent_node_id,
-                            "prevSiblingNodeId": n.prev_sibling_node_id,
-                            "nextSiblingNodeId": n.next_sibling_node_id,
-                            "title": _safe_text(n.title),
-                            "anchorText": _safe_text(n.anchor_text),
-                            "sectionPath": _safe_text(n.section_path),
-                            "canonicalPath": _safe_text(n.canonical_path),
-                            "contentText": _safe_text(n.content_text),
-                            "itemIndex": n.item_index,
-                            "normalizedTitle": _normalize(n.title),
-                        },
-                    )
-
-            # 4. 创建关系
-            for n in db_nodes:
-                if n.id is None:
-                    continue
-                if n.node_type == 0:
-                    # DOCUMENT type — skip
-                    continue
-                if n.node_type == 1:
-                    if n.parent_node_id is None:
-                        # Document -> Section
-                        await session.run(
-                            """
-                                MATCH (d:Document {documentId: $documentId}),
-                                      (s:Section {documentId: $documentId, nodeId: $nodeId})
-                                MERGE (d)-[:HAS_SECTION]->(s)
-                                MERGE (s)-[:BELONGS_TO_DOCUMENT]->(d)
-                            """,
-                            documentId=db_doc_id,
-                            nodeId=n.id,
-                        )
-                    else:
-                        # Section -> child Section
-                        await session.run(
-                            """
-                                MATCH (p:Section {documentId: $documentId, nodeId: $parentNodeId}),
-                                      (s:Section {documentId: $documentId, nodeId: $nodeId})
-                                MERGE (p)-[:HAS_CHILD]->(s)
-                            """,
-                            documentId=db_doc_id,
-                            parentNodeId=n.parent_node_id,
-                            nodeId=n.id,
-                        )
-
-                    # Section sibling edges
-                    if n.next_sibling_node_id is not None:
-                        await session.run(
-                            """
-                                MATCH (a:Section {documentId: $documentId, nodeId: $nodeId}),
-                                      (b:Section {documentId: $documentId, nodeId: $nextNodeId})
-                                MERGE (a)-[:NEXT_SIBLING]->(b)
-                                MERGE (b)-[:PREV_SIBLING]->(a)
-                            """,
-                            documentId=db_doc_id,
-                            nodeId=n.id,
-                            nextNodeId=n.next_sibling_node_id,
-                        )
-                    elif n.prev_sibling_node_id is not None:
-                        await session.run(
-                            """
-                                MATCH (a:Section {documentId: $documentId, nodeId: $prevNodeId}),
-                                      (b:Section {documentId: $documentId, nodeId: $nodeId})
-                                MERGE (a)-[:NEXT_SIBLING]->(b)
-                                MERGE (b)-[:PREV_SIBLING]->(a)
-                            """,
-                            documentId=db_doc_id,
-                            prevNodeId=n.prev_sibling_node_id,
-                            nodeId=n.id,
-                        )
-                else:
-                    # Section -> Item
-                    await session.run(
-                        """
-                            MATCH (s:Section {documentId: $documentId, nodeId: $sectionNodeId}),
-                                  (i:Item {documentId: $documentId, nodeId: $nodeId})
-                            MERGE (s)-[:HAS_ITEM]->(i)
-                            MERGE (i)-[:BELONGS_TO_SECTION]->(s)
-                        """,
-                        documentId=db_doc_id,
-                        sectionNodeId=n.parent_node_id,
-                        nodeId=n.id,
-                    )
-
-                    # Item sibling edges
-                    if n.next_sibling_node_id is not None:
-                        await session.run(
-                            """
-                                MATCH (a:Item {documentId: $documentId, nodeId: $nodeId}),
-                                      (b:Item {documentId: $documentId, nodeId: $nextNodeId})
-                                MERGE (a)-[:NEXT_ITEM]->(b)
-                                MERGE (b)-[:PREV_ITEM]->(a)
-                            """,
-                            documentId=db_doc_id,
-                            nodeId=n.id,
-                            nextNodeId=n.next_sibling_node_id,
-                        )
-                    elif n.prev_sibling_node_id is not None:
-                        await session.run(
-                            """
-                                MATCH (a:Item {documentId: $documentId, nodeId: $prevNodeId}),
-                                      (b:Item {documentId: $documentId, nodeId: $nodeId})
-                                MERGE (a)-[:NEXT_ITEM]->(b)
-                                MERGE (b)-[:PREV_ITEM]->(a)
-                            """,
-                            documentId=db_doc_id,
-                            prevNodeId=n.prev_sibling_node_id,
-                            nodeId=n.id,
-                        )
-
-            # 5. 创建索引 (needed for query performance)
-            await session.run(
-                "CREATE INDEX document_document_id IF NOT EXISTS FOR (d:Document) ON (d.documentId)"
-            )
-            await session.run(
-                "CREATE INDEX section_node_id IF NOT EXISTS FOR (s:Section) ON (s.nodeId)"
-            )
-            await session.run(
-                "CREATE INDEX section_document_id IF NOT EXISTS FOR (s:Section) ON (s.documentId)"
-            )
-            await session.run(
-                "CREATE INDEX section_document_node_id IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.nodeId)"
-            )
-            await session.run(
-                "CREATE INDEX section_node_code IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.nodeCode)"
-            )
-            await session.run(
-                "CREATE INDEX section_title IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.normalizedTitle)"
-            )
-            await session.run("CREATE INDEX item_node_id IF NOT EXISTS FOR (i:Item) ON (i.nodeId)")
-            await session.run(
-                "CREATE INDEX item_document_node_id IF NOT EXISTS FOR (i:Item) ON (i.documentId, i.nodeId)"
-            )
-            await session.run(
-                "CREATE INDEX item_index IF NOT EXISTS FOR (i:Item) ON (i.documentId, i.sectionPath, i.itemIndex)"
-            )
+            await _delete_document_graph(session, db_doc_id, doc_id)
+            await _create_document_node(session, db_doc_id, doc_id, document_name, parse_task_val)
+            await _create_structure_nodes(session, db_nodes, db_doc_id, doc_id, parse_task_val)
+            await _create_relations(session, db_nodes, db_doc_id)
 
         logger.info("neo4j sync nodes success", doc_id=doc_id)
-
-        # 索引创建（独立处理，失败不影响节点同步）
-        try:
-            await session.run(
-                "CREATE INDEX document_document_id IF NOT EXISTS FOR (d:Document) ON (d.documentId)"
-            )
-            await session.run(
-                "CREATE INDEX section_node_id IF NOT EXISTS FOR (s:Section) ON (s.nodeId)"
-            )
-            await session.run(
-                "CREATE INDEX section_document_id IF NOT EXISTS FOR (s:Section) ON (s.documentId)"
-            )
-            await session.run(
-                "CREATE INDEX section_document_node_id IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.nodeId)"
-            )
-            await session.run(
-                "CREATE INDEX section_node_code IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.nodeCode)"
-            )
-            await session.run(
-                "CREATE INDEX section_title IF NOT EXISTS FOR (s:Section) ON (s.documentId, s.normalizedTitle)"
-            )
-            await session.run("CREATE INDEX item_node_id IF NOT EXISTS FOR (i:Item) ON (i.nodeId)")
-            await session.run(
-                "CREATE INDEX item_document_node_id IF NOT EXISTS FOR (i:Item) ON (i.documentId, i.nodeId)"
-            )
-            await session.run(
-                "CREATE INDEX item_index IF NOT EXISTS FOR (i:Item) ON (i.documentId, i.sectionPath, i.itemIndex)"
-            )
-        except Exception as index_err:
-            logger.warning("neo4j index creation failed", error=str(index_err))
-
+        async with driver.session() as session:
+            await _create_indexes(session)
     except Exception as e:
         logger.error("failed to sync nodes to neo4j", error=str(e))
 
