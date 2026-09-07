@@ -3,6 +3,11 @@ Pipeline RAG Python — FastAPI 应用入口
 负责：应用初始化、lifespan 生命周期管理、中间件挂载、路由注册
 """
 
+# ── 全局 structlog 配置 ──────────────────────────────────────────────────
+# uvicorn 新版默认 log_config 不配置 root logger -> stdlib LoggerFactory 的
+# structlog 事件 propagate 到 root 无 handler，INFO 被静默丢弃（观测盲区，
+# 018 实证：API 进程 structlog 0 输出，排查全靠 trace 落库）。
+import logging as _logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -13,20 +18,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.config import get_settings
-from app.db.session import close_agent_pool, close_db, init_db
+from app.db.session import close_db, init_db
 from app.infra.es import close_es, init_es
 from app.infra.health import mark_startup_complete
 from app.infra.middleware import request_id_middleware
 from app.infra.minio import close_minio, init_minio
 from app.infra.redis_lease import close_redis, init_redis
-from app.infra.tracing import init_tracing
 
-# ── 全局 structlog 配置 ──────────────────────────────────────────────────
+if not _logging.getLogger().handlers:
+    _logging.basicConfig(level=_logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
+
 structlog.configure(
     processors=[
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
-        structlog.stdlib.add_logger_name,
         structlog.processors.TimeStamper(fmt="iso"),
         structlog.dev.ConsoleRenderer()
         if get_settings().app.debug
@@ -34,7 +39,9 @@ structlog.configure(
     ],
     wrapper_class=structlog.stdlib.BoundLogger,
     context_class=dict,
-    logger_factory=structlog.stdlib.LoggerFactory(),
+    # 018: stdlib LoggerFactory 依赖 root handler，uvicorn 默认 log_config
+    # 不配 root -> INFO 静默丢弃。WriteLoggerFactory 原生写 stdout（不依赖 logging）。
+    logger_factory=structlog.WriteLoggerFactory(),
     cache_logger_on_first_use=True,
 )
 
@@ -76,9 +83,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ── 启动阶段 ──────────────────────────────────────────────────────────
     logger.info("pipeline-rag starting", env=settings.app.env)
 
-    # 可观测性（最先初始化，确保后续日志/Trace 可用）
-    if settings.otel.enabled:
-        init_tracing()
+    # OpenTelemetry（OTLP HTTP → Langfuse/独立后端），先于业务初始化
+    from app.observability.otel_setup import init_otel
+
+    init_otel(app)
+
+    # 事件总线默认监听者（指标 + 结构化日志），先于业务启动注册
+    from app.eventbus.listeners.metrics_listener import register_listeners
+
+    register_listeners()
 
     from app.infra.pg import close_pg, init_pg
 
@@ -121,6 +134,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     init_minio()
     logger.info("minio client initialized")
 
+    # 飞书机器人渠道（P3-4）：长连接事件订阅
+    feishu_gateway = None
+    if settings.feishu.enabled:
+        from app.chat.channels.feishu_client import get_gateway
+        from app.chat.channels.feishu_event_handler import handle_message_event
+
+        feishu_gateway = get_gateway()
+        feishu_gateway.set_handler(handle_message_event)
+        feishu_gateway.start()
+
     logger.info("pipeline-rag started", host=settings.app.host, port=settings.app.port)
     mark_startup_complete()
 
@@ -128,6 +151,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # ── 关闭阶段 ──────────────────────────────────────────────────────────
     logger.info("pipeline-rag shutting down")
+    if feishu_gateway is not None:
+        feishu_gateway.stop()
     close_minio()
     if settings.neo4j.enabled:
         from app.infra.neo4j import close_neo4j
@@ -137,7 +162,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await close_redis()
     await close_pg()
     await close_db()
-    await close_agent_pool()
+
+    # 可观测性退出：flush 待上报的 trace/span，避免丢失
+    from app.observability.langfuse_client import shutdown_langfuse
+    from app.observability.otel_setup import shutdown_otel
+
+    shutdown_otel()
+    shutdown_langfuse()
     logger.info("pipeline-rag stopped")
 
 
@@ -183,6 +214,11 @@ def create_app() -> FastAPI:
         from app.api.admin_auth import chat_auth_middleware
 
         app.middleware("http")(chat_auth_middleware)
+
+    # 读取 OTel server span 的 trace_id 挂到 request.state（业务层复用 → OTel/应用同 trace）
+    from app.observability.otel_setup import otel_trace_context_middleware
+
+    app.middleware("http")(otel_trace_context_middleware)
 
     # ── 路由注册 ──────────────────────────────────────────────────────────
     from app.api.health import router as health_router

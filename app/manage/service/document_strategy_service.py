@@ -5,35 +5,55 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import TYPE_CHECKING
-
 import structlog
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.timeutil import utc_now_naive
 from app.infra.id_generator import next_id
 
-if TYPE_CHECKING:
-    pass
+# 策略类型/角色/管道编码的唯一来源是 rules 模块；这里再做一次导出，
+# 因为路由与切块任务历史上都按 document_strategy_service.X 引用，改路径是无谓的破坏。
+from app.manage.service.document_strategy_rules import (
+    PIPELINE_CHILD,
+    PIPELINE_PARENT,
+    ROLE_ENHANCE,
+    ROLE_FALLBACK,
+    ROLE_OPTIMIZE,
+    ROLE_PRIMARY,
+    SOURCE_SYSTEM_RECOMMEND,
+    STRATEGY_LLM,
+    STRATEGY_RECURSIVE,
+    STRATEGY_SEMANTIC,
+    STRATEGY_STRUCTURE,
+    build_recommendation,
+    should_recommend_llm,
+)
 
 logger = structlog.get_logger(__name__)
 
-# Status codes for strategy types and roles
-STRATEGY_STRUCTURE = 1
-STRATEGY_RECURSIVE = 2
-STRATEGY_SEMANTIC = 3
-STRATEGY_LLM = 4
+__all__ = [
+    "PIPELINE_CHILD",
+    "PIPELINE_PARENT",
+    "ROLE_ENHANCE",
+    "ROLE_FALLBACK",
+    "ROLE_OPTIMIZE",
+    "ROLE_PRIMARY",
+    "SOURCE_SYSTEM_RECOMMEND",
+    "STRATEGY_LLM",
+    "STRATEGY_RECURSIVE",
+    "STRATEGY_SEMANTIC",
+    "STRATEGY_STRUCTURE",
+    "build_chunks",
+    "build_recommendation",
+    "confirm_strategy",
+    "get_next_plan_version",
+    "normalize_steps",
+    "query_strategy_plan",
+    "recommend_strategy",
+    "should_recommend_llm",
+]
 
-ROLE_PRIMARY = 1
-ROLE_FALLBACK = 2
-ROLE_OPTIMIZE = 3
-ROLE_ENHANCE = 4
-
-PIPELINE_PARENT = "parent"
-PIPELINE_CHILD = "child"
-
-SOURCE_SYSTEM_RECOMMEND = 1
 SOURCE_USER_ADD = 2
 SOURCE_USER_KEEP = 3
 
@@ -64,156 +84,80 @@ async def get_next_plan_version(db: AsyncSession, doc_id: str) -> int:
 
 
 async def recommend_strategy(db: AsyncSession, doc_id: str) -> None:
-    from app.db.models.document import DocumentStrategyPlan, DocumentStrategyStep
+    """AI (或启发式) 推荐适合该文档的切块策略。
 
-    """
-    AI (或启发式) 推荐适合该文档的切块策略。
-     生成 PARENT 和 CHILD 双管道步骤，包含主策略 + 优化/兜底/增强策略。
-     不删除已有方案（版本递增）。
-    """
-    logger.info("recommending strategy for document", doc_id=doc_id)
+    生成 PARENT 和 CHILD 双管道步骤，包含主策略 + 优化/兜底/增强策略。
+    不删除已有方案（版本递增）。
 
+    选择规则本身在 app/manage/service/document_strategy_rules.py（纯计算、可单测）；
+    这里只负责读文档特征、把规则结果落成 ORM 行。
+    """
     from sqlalchemy import func
 
-    from app.db.models.document import Document, DocumentStructureNode
-
-    doc_stmt = select(
-        Document.id, Document.content_quality_level, Document.file_type, Document.char_count
+    from app.common.utils import safe_int
+    from app.config import get_settings
+    from app.db.models.document import (
+        Document,
+        DocumentStrategyPlan,
+        DocumentStrategyStep,
+        DocumentStructureNode,
     )
-    doc_stmt = doc_stmt.where(Document.doc_id == doc_id)
-    doc_res = await db.execute(doc_stmt)
+    from app.manage.service import document_strategy_rules as rules
+
+    logger.info("recommending strategy for document", doc_id=doc_id)
+
+    doc_res = await db.execute(
+        select(
+            Document.id, Document.content_quality_level, Document.file_type, Document.char_count
+        ).where(Document.doc_id == doc_id)
+    )
     doc_row = doc_res.first()
     if not doc_row:
         logger.error("document not found for strategy recommendation", doc_id=doc_id)
         raise ValueError(f"document not found: {doc_id}")
+
     doc_internal_id = doc_row[0]
-    content_quality_level = doc_row[1] or 0
-    file_type = doc_row[2] or ""
-    char_count = doc_row[3] or 0
+    content_quality_level = safe_int(doc_row[1], default=0)
+    file_type = safe_int(doc_row[2], default=0)
+    char_count = safe_int(doc_row[3], default=0)
 
-    stmt = select(
-        func.count(DocumentStructureNode.id), func.max(DocumentStructureNode.depth)
-    ).where(DocumentStructureNode.document_id == doc_internal_id)
-    res = await db.execute(stmt)
-    row = res.first()
-    heading_count = row[0] if row else 0
-    max_depth = row[1] if row and row[1] is not None else 0
+    node_res = await db.execute(
+        select(func.count(DocumentStructureNode.id), func.max(DocumentStructureNode.depth)).where(
+            DocumentStructureNode.document_id == doc_internal_id
+        )
+    )
+    node_row = node_res.first()
+    heading_count = node_row[0] if node_row else 0
+    max_depth = node_row[1] if node_row and node_row[1] is not None else 0
 
-    # structure recommended when file type supports it and either structureLevel >= MEDIUM or headingCount >= 2
-    structure_suitable_file_types = {1, 2, 3, 5, 6}  # PDF, DOC, DOCX, MD, HTML
-    has_structure = file_type in structure_suitable_file_types and (
-        heading_count >= 2 or (max_depth or 0) >= 2
+    recommendation = rules.build_recommendation(
+        content_quality_level=content_quality_level,
+        file_type=file_type,
+        char_count=char_count,
+        heading_count=heading_count,
+        max_depth=max_depth,
+        llm_switch_enabled=bool(
+            getattr(get_settings().chunk, "recommend_llm_when_low_quality", True)
+        ),
     )
 
-    reason_list = []
     plan_id = next_id()
     plan_version = await get_next_plan_version(db, doc_id)
-    steps = []
-    step_no = 1
-
-    # ── Parent pipeline ──
-    if has_structure:
-        steps.append(
-            DocumentStrategyStep(
-                id=next_id(),
-                plan_id=plan_id,
-                document_id=doc_internal_id,
-                step_no=step_no,
-                pipeline_type=PIPELINE_PARENT,
-                strategy_type=STRATEGY_STRUCTURE,
-                strategy_role=ROLE_PRIMARY,
-                source_type=SOURCE_SYSTEM_RECOMMEND,
-                execute_status=EXECUTE_WAIT,
-                recommend_reason="检测到文档具有较明显的标题或章节结构，父块优先保留天然章节边界。",
-            )
-        )
-        step_no += 1
-        reason_list.append("父块流水线优先采用基于文档结构切块，保留回答阶段需要的大语义单元。")
-    else:
-        steps.append(
-            DocumentStrategyStep(
-                id=next_id(),
-                plan_id=plan_id,
-                document_id=doc_internal_id,
-                step_no=step_no,
-                pipeline_type=PIPELINE_PARENT,
-                strategy_type=STRATEGY_RECURSIVE,
-                strategy_role=ROLE_PRIMARY,
-                source_type=SOURCE_SYSTEM_RECOMMEND,
-                execute_status=EXECUTE_WAIT,
-                recommend_reason="未识别出稳定结构时，父块先使用较大粒度的递归分块作为稳定回答单元。",
-            )
-        )
-        step_no += 1
-        reason_list.append("父块流水线未命中明显结构信号，默认使用较大粒度递归分块作为回答单元。")
-
-    # ── Child pipeline (primary + fallback) ──
-    # contentQualityLevel: 3=HIGH, 2=MEDIUM, 1=LOW
-    llm_recommended = content_quality_level == 1 and char_count >= 500
-    semantic_recommended = not llm_recommended and char_count >= 1000 and heading_count >= 2
-
-    children_added = 0
-    if llm_recommended:
-        steps.append(
-            DocumentStrategyStep(
-                id=next_id(),
-                plan_id=plan_id,
-                document_id=doc_internal_id,
-                step_no=step_no,
-                pipeline_type=PIPELINE_CHILD,
-                strategy_type=STRATEGY_LLM,
-                strategy_role=ROLE_PRIMARY,
-                source_type=SOURCE_SYSTEM_RECOMMEND,
-                execute_status=EXECUTE_WAIT,
-                recommend_reason="文档质量偏低或结构识别不稳定，子块先使用大模型智能切块增强复杂场景。",
-            )
-        )
-        step_no += 1
-        children_added += 1
-        reason_list.append("子块流水线追加大模型智能切块，处理低质量或结构不稳定文本。")
-    elif semantic_recommended:
-        steps.append(
-            DocumentStrategyStep(
-                id=next_id(),
-                plan_id=plan_id,
-                document_id=doc_internal_id,
-                step_no=step_no,
-                pipeline_type=PIPELINE_CHILD,
-                strategy_type=STRATEGY_SEMANTIC,
-                strategy_role=ROLE_PRIMARY,
-                source_type=SOURCE_SYSTEM_RECOMMEND,
-                execute_status=EXECUTE_WAIT,
-                recommend_reason="文本主题边界相对明确，子块先使用语义分块优化召回边界。",
-            )
-        )
-        step_no += 1
-        children_added += 1
-        reason_list.append("子块流水线优先采用语义分块，优化召回边界和主题完整性。")
-
-    # Always add recursive fallback in child pipeline
-    steps.append(
+    steps = [
         DocumentStrategyStep(
             id=next_id(),
             plan_id=plan_id,
             document_id=doc_internal_id,
             step_no=step_no,
-            pipeline_type=PIPELINE_CHILD,
-            strategy_type=STRATEGY_RECURSIVE,
-            strategy_role=ROLE_FALLBACK,
-            source_type=SOURCE_SYSTEM_RECOMMEND,
+            pipeline_type=spec.pipeline_type,
+            strategy_type=spec.strategy_type,
+            strategy_role=spec.strategy_role,
+            source_type=spec.source_type,
             execute_status=EXECUTE_WAIT,
-            recommend_reason="文档整体较长、存在超长段落，或需要在增强切块后追加长度兜底。",
+            recommend_reason=spec.recommend_reason,
         )
-    )
-    step_no += 1
-    children_added += 1
-    reason_list.append("子块流水线追加递归分块，控制召回单元长度并作为兜底。")
-
-    # ── Build strategy snapshot ──────────────────────────────────────────────
-    parent_step_types = [str(s.strategy_type) for s in steps if s.pipeline_type == PIPELINE_PARENT]
-    child_step_types = [str(s.strategy_type) for s in steps if s.pipeline_type == PIPELINE_CHILD]
-    strategy_snapshot = f"PARENT:{','.join(parent_step_types)};CHILD:{','.join(child_step_types)}"
-
+        for step_no, spec in enumerate(recommendation.steps, start=1)
+    ]
     plan = DocumentStrategyPlan(
         id=plan_id,
         document_id=doc_internal_id,
@@ -221,15 +165,20 @@ async def recommend_strategy(db: AsyncSession, doc_id: str) -> None:
         plan_source=1,
         plan_status=PLAN_STATUS_PENDING,
         strategy_count=len(steps),
-        strategy_snapshot=strategy_snapshot,
-        recommend_reason="；".join(reason_list),
+        strategy_snapshot=recommendation.snapshot,
+        recommend_reason=recommendation.reason_text,
         confirm_user_id=None,
         confirm_time=None,
     )
     db.add(plan)
     db.add_all(steps)
     await db.flush()
-    logger.info("strategy recommended", doc_id=doc_id, plan_id=plan_id, snapshot=strategy_snapshot)
+    logger.info(
+        "strategy recommended",
+        doc_id=doc_id,
+        plan_id=plan_id,
+        snapshot=recommendation.snapshot,
+    )
 
 
 async def query_strategy_plan(db: AsyncSession, doc_id: str) -> dict | None:
@@ -410,7 +359,7 @@ async def confirm_strategy(db: AsyncSession, doc_id: str, plan_id: int, user_id:
 
     plan.plan_status = PLAN_STATUS_CONFIRMED
     plan.confirm_user_id = user_id
-    plan.confirm_time = datetime.now()
+    plan.confirm_time = utc_now_naive()
 
     if doc:
         doc.strategy_status = DocumentStrategyStatusEnum.CONFIRMED.value
@@ -420,7 +369,7 @@ async def confirm_strategy(db: AsyncSession, doc_id: str, plan_id: int, user_id:
     logger.info("strategy confirmed", doc_id=doc_id, plan_id=plan_id)
 
 
-async def build_chunks(db: AsyncSession, doc_id: str, text: str, task_id: str) -> list[dict]:
+async def build_chunks(db: AsyncSession, doc_id: str, text: str, task_id: str = "0") -> list[dict]:
     from app.db.models.document import DocumentStrategyPlan, DocumentStrategyStep
 
     """批量构建 Parent-Child 切块关联关系"""
@@ -462,21 +411,100 @@ async def build_chunks(db: AsyncSession, doc_id: str, text: str, task_id: str) -
                 if strategy_type:
                     child_strategies.append(strategy_type)
 
-    from app.document.chunker import ChunkConfig, ChunkPipeline, ChunkStrategyType
+    from app.document.chunker import (
+        Chunk,
+        ChunkConfig,
+        ChunkPipeline,
+        ChunkStrategyType,
+        LLMChunker,
+        RecursiveChunker,
+        SemanticChunker,
+        StructureChunker,
+    )
+    from app.document.chunker.config import chunk_config_from_settings, llm_chunking_enabled
 
     if not child_strategies:
-        child_strategies = [ChunkStrategyType.STRUCTURE, ChunkStrategyType.RECURSIVE]
+        child_strategies = [ChunkStrategyType.RECURSIVE]
 
-    parent_pipeline = ChunkPipeline(strategies=parent_strategies, config=ChunkConfig())
-    child_pipeline = ChunkPipeline(strategies=child_strategies, config=ChunkConfig())
+    parent_chunks: list[Chunk] = []
+    child_chunks: list[Chunk] = []
 
-    parent_chunks = await parent_pipeline.run(text, doc_id) if parent_strategies else []
-    child_chunks = await child_pipeline.run(text, doc_id)
+    # 1. 执行父块策略 (Parent Strategy)
+    if parent_strategies:
+        if ChunkStrategyType.STRUCTURE in parent_strategies:
+            parent_chunks = await StructureChunker().chunk(
+                text, doc_id, chunk_config_from_settings("structure")
+            )
+        elif ChunkStrategyType.RECURSIVE in parent_strategies:
+            # B1-4：父块尺寸改为读 CHUNK_RECURSIVE_MAX_CHARS / CHUNK_RECURSIVE_OVERLAP_CHARS
+            parent_chunks = await RecursiveChunker().chunk(
+                text, doc_id, chunk_config_from_settings("recursive")
+            )
+
+        for p in parent_chunks:
+            p.chunk_type = "parent"
+            p.document_id = doc_internal_id or 0
+            p.plan_id = plan_id
+
+    # 2. 执行子块策略 (Child Strategy)，与父块建立严格的关联引用
+    if parent_chunks:
+        # B1-4：CHUNK_LLM_ENABLED 是 LLM 切分总开关，关掉时即使策略配了 LLM 也回落递归切分
+        use_llm_chunking = ChunkStrategyType.LLM in child_strategies and llm_chunking_enabled()
+        if ChunkStrategyType.LLM in child_strategies and not use_llm_chunking:
+            logger.warning(
+                "llm chunking disabled by CHUNK_LLM_ENABLED, falling back to recursive chunking",
+                doc_id=doc_id,
+            )
+        if use_llm_chunking:
+            _llm_cfg = chunk_config_from_settings("llm")
+            for p in parent_chunks:
+                p_children = await LLMChunker().chunk(p.content, doc_id, _llm_cfg)
+                for c in p_children:
+                    c.parent_chunk_id = p.chunk_id
+                    c.section_title = p.section_title
+                    c.section_path = p.section_path
+                    c.structure_node_id = p.structure_node_id
+                    c.structure_node_type = p.structure_node_type
+                    c.canonical_path = p.canonical_path
+                child_chunks.extend(p_children)
+        elif ChunkStrategyType.RECURSIVE in child_strategies or not child_strategies:
+            child_chunks = await RecursiveChunker().chunk_parents(
+                parent_chunks, chunk_config_from_settings("recursive_child")
+            )
+        else:
+            child_chunks = await RecursiveChunker().chunk_parents(
+                parent_chunks, chunk_config_from_settings("no_split")
+            )
+
+        if ChunkStrategyType.SEMANTIC in child_strategies and child_chunks:
+            child_chunks = await SemanticChunker().chunk(
+                child_chunks, chunk_config_from_settings("semantic")
+            )
+    else:
+        child_pipeline = ChunkPipeline(strategies=child_strategies, config=ChunkConfig())
+        child_chunks = await child_pipeline.run(text, doc_id)
+
+    for idx, c in enumerate(child_chunks):
+        c.chunk_type = "child"
+        c.chunk_index = idx
+        c.document_id = doc_internal_id or 0
+        c.plan_id = plan_id
+
+    # 3. 幂等保存父块至 MySQL DocumentParentBlock (先删旧，再插新)
+    if doc_internal_id:
+        await db.execute(
+            delete(DocumentParentBlock).where(DocumentParentBlock.document_id == doc_internal_id)
+        )
 
     if parent_chunks:
+        from app.common.utils import stable_id_to_int
+
         for p in parent_chunks:
+            matched_children = [c for c in child_chunks if c.parent_chunk_id == p.chunk_id]
+            start_no = min((c.chunk_index for c in matched_children), default=None)
+            end_no = max((c.chunk_index for c in matched_children), default=None)
             pb = DocumentParentBlock(
-                id=int(p.chunk_id) if p.chunk_id.isdigit() else next_id(),
+                id=stable_id_to_int(p.chunk_id),
                 document_id=doc_internal_id,
                 task_id=task_id,
                 plan_id=plan_id,
@@ -490,18 +518,24 @@ async def build_chunks(db: AsyncSession, doc_id: str, text: str, task_id: str) -
                 parent_text=p.content,
                 char_count=len(p.content),
                 token_count=p.token_count,
-                child_count=sum(1 for c in child_chunks if c.parent_chunk_id == p.chunk_id),
+                child_count=len(matched_children),
+                start_chunk_no=start_no,
+                end_chunk_no=end_no,
             )
             db.add(pb)
         await db.flush()
-        logger.info("parent blocks saved", count=len(parent_chunks), doc_id=doc_id)
+        logger.info(
+            "parent blocks saved",
+            count=len(parent_chunks),
+            doc_id=doc_id,
+            children_linked=len(child_chunks),
+        )
 
     import dataclasses
 
-    for c in child_chunks:
-        c.document_id = doc_internal_id or 0
-
-    return [dataclasses.asdict(c) for c in child_chunks]
+    # 返回父块与子块的合集，使下游 VectorizerService 和 PGVector document_chunk 能够完整落盘
+    all_chunks = parent_chunks + child_chunks
+    return [dataclasses.asdict(c) for c in all_chunks]
 
 
 def _map_strategy_type(type_code: int):
