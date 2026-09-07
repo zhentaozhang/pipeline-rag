@@ -2,6 +2,8 @@
 知识路由 Elasticsearch 倒排索引管理
 """
 
+from datetime import datetime
+
 import structlog
 from elasticsearch.helpers import async_bulk
 from sqlalchemy import select
@@ -18,7 +20,8 @@ from app.infra.es import get_es
 logger = structlog.get_logger(__name__)
 settings = get_settings()
 
-ROUTE_INDEX_PREFIX = f"{settings.es.index_prefix}_knowledge_route"
+# B1-4：读 ES_ROUTE_INDEX_NAME（默认 {index_prefix}_knowledge_route）
+ROUTE_INDEX_PREFIX = settings.es.route_index_name
 ROUTE_INDEX = f"{ROUTE_INDEX_PREFIX}"
 SCOPE_ROUTE_INDEX = ROUTE_INDEX
 TOPIC_ROUTE_INDEX = ROUTE_INDEX
@@ -194,10 +197,7 @@ def _extract_entity_terms(text: str) -> list[str]:
         return []
     # 使用 TextRank 或 TF-IDF 提取关键词
     keywords = jieba.analyse.extract_tags(text, topK=10)
-    return keywords
-
-
-from datetime import datetime
+    return [str(k) for k in keywords]
 
 
 async def sync_all_routes(updated_after: datetime | None = None) -> None:
