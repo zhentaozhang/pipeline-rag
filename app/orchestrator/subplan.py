@@ -12,11 +12,11 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from app.chat.schema import SubPlan
 from app.common.enums import ExecutionMode
+from app.contracts import SubPlan
 
 if TYPE_CHECKING:
-    from app.chat.schema import ExecutionPlan
+    from app.contracts import ExecutionPlan
 
 logger = structlog.get_logger(__name__)
 
@@ -70,6 +70,10 @@ def validate_sub_plans(sub_plans: list[SubPlan]) -> tuple[bool, list[str]]:
     for sp in sub_plans:
         if not sp.question or not sp.question.strip():
             errors.append(f"子计划 {sp.id} 问题为空")
+        if sp.mode == ExecutionMode.MULTI_AGENT:
+            # B2-3：并行执行器不接受 MULTI_AGENT 子计划（再并行），此前静默退化成
+            # 一句"无需并行处理。"，把分解错误伪装成"模型决定不用并行"。
+            errors.append(f"子计划 {sp.id} 不允许嵌套 MULTI_AGENT（并行不可再并行）")
         for dep_id in sp.depends_on:
             if dep_id not in ids:
                 errors.append(f"子计划 {sp.id} 依赖 {dep_id} 不存在")

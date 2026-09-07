@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,10 +19,12 @@ from app.common.enums import (
     DocumentPipelineStageEnum,
     DocumentTaskStageEnum,
 )
+from app.common.timeutil import utc_now_naive
 from app.document.tasks import _base as base
 from app.document.tasks import _stale_orphan_stmt
 from app.manage.service import document_service
 from app.manage.service.document_service import is_failed_document
+from tests.fakes import FakeSession as _FakeDb
 
 DOC_UUID = "0192f0c8-7f0a-7d3b-9f39-5a1f0d5c1e77"
 
@@ -36,25 +38,21 @@ class _FakeTaskSelf:
         self.retried.append(exc)
 
 
-class _FakeDb:
-    def __init__(self) -> None:
-        self.commits = 0
-
-    async def commit(self) -> None:
-        self.commits += 1
-
-
 def test_task_failed_marks_document_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     """任务失败必须落 PARSE_FAILED + FAILED，而不是只回退 stage"""
     recorded: list[tuple[str, str]] = []
     monkeypatch.setattr(base, "_save_log", lambda *a, **k: None)
     monkeypatch.setattr(base, "_compensate", lambda *a, **k: None)
     monkeypatch.setattr(base, "_update_task_status", lambda *a, **k: None)
-    monkeypatch.setattr(base, "_update_document_failed", lambda doc_id, msg: recorded.append((doc_id, msg)))
+    monkeypatch.setattr(
+        base, "_update_document_failed", lambda doc_id, msg: recorded.append((doc_id, msg))
+    )
 
     task_self = _FakeTaskSelf()
     exc = RuntimeError("pdf parse crashed")
-    base._task_failed(task_self, DOC_UUID, DocumentTaskStageEnum.CONTENT_PARSE.value, "解析失败", exc)
+    base._task_failed(
+        task_self, DOC_UUID, DocumentTaskStageEnum.CONTENT_PARSE.value, "解析失败", exc
+    )
 
     assert len(recorded) == 1
     doc_id, msg = recorded[0]
@@ -65,8 +63,10 @@ def test_task_failed_marks_document_failed(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_cleanup_query_includes_parse_failed_zombies() -> None:
     """cleanup 必须能扫到「已失败但 stage 未收敛」的僵尸行，同时保留原中间态扫描"""
-    stmt = _stale_orphan_stmt(datetime.now() - timedelta(hours=2))
-    sql = " ".join(str(stmt.compile(dialect=mysql.dialect(), compile_kwargs={"literal_binds": True})).split())
+    stmt = _stale_orphan_stmt(utc_now_naive() - timedelta(hours=2))
+    sql = " ".join(
+        str(stmt.compile(dialect=mysql.dialect(), compile_kwargs={"literal_binds": True})).split()
+    )
     sql_low = sql.lower()
 
     assert f"parse_status = {DocumentParseStatusEnum.PARSE_FAILED.value}" in sql_low

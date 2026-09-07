@@ -15,9 +15,9 @@ import pytest
 
 import app.executors.rag as rag_executor_module
 import app.rag.engine as engine_module
-from app.chat.schema import Evidence, ExecutionPlan, SubQuestion, SubQuestionEvidence
 from app.chat.task_info import ChatTaskInfo
 from app.common.enums import ExecutionMode
+from app.contracts import Evidence, ExecutionPlan, SubQuestion, SubQuestionEvidence
 from app.rag.engine import RagRetrievalContext, RagRetrievalEngine
 
 NO_EVIDENCE_REPLY = "当前没有从已接入文档中检索到足够证据，暂时不能给出可靠结论。"
@@ -248,7 +248,9 @@ async def run_executor(monkeypatch, context, plan=None):
     )
     task = ChatTaskInfo(conversation_id="c1", question=plan.original_question)
     executor = rag_executor_module.RagChatExecutor(db=None, task=task)
-    events = [json.loads(chunk.removeprefix("data: ").strip()) async for chunk in executor.execute(plan)]
+    events = [
+        json.loads(chunk.removeprefix("data: ").strip()) async for chunk in executor.execute(plan)
+    ]
     return executor, events
 
 

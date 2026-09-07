@@ -1,84 +1,37 @@
-"""
-RAG 双通道检索引擎主入口
-
-流程：
-1. asyncio 并行执行 SubQuestion 检索（含超时 + exceptionally 降级）
-2. 每个 SubQuestion 内 channels 并行执行
-3. EvidenceGate 过滤低质量命中
-4. RRF 融合（K=60）
-5. ParentBlock 提升（Child 检索 → Parent 上下文）
-6. Rerank 精排（可选）
-7. Top-K 截取 → 分配 Reference ID → 留痕溯源 (Trace)
+"""RAG 双通道检索引擎主入口：子问题并行检索 → 通道并行 → EvidenceGate → RRF
+融合 → 父块提升 → 可选重排 → Top-K 截取与留痕。
 """
 
 import asyncio
 import time
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
 
-from app.chat.schema import Evidence, ExecutionPlan, SubQuestion, SubQuestionEvidence
 from app.config import get_settings
+from app.contracts import Evidence, ExecutionPlan, SubQuestion, SubQuestionEvidence
 from app.observability.enums import SpanKind, SpanStatus
-from app.observability.metrics import (
-    RETRIEVAL_CHANNEL_DURATION,
-    RETRIEVAL_CHANNEL_TOTAL,
-    RETRIEVAL_EMPTY_TOTAL,
-)
+from app.observability.metrics import RETRIEVAL_EMPTY_TOTAL
 from app.observability.models import SpanContext
-from app.observability.tracer import next_id_str
-from app.rag.fusion import rrf_fusion
+from app.observability.tracer import new_span_id
+from app.rag import channel_stage, corrective_stage, rerank_stage, retrieve_stage
+from app.rag.engine_gates import EvidenceGateMixin
+from app.rag.engine_types import RagRetrievalContext, RetrievalChannelResult
 from app.rag.parent_block import ParentBlockElevator
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
 
 
-@dataclass
-class RagRetrievalContext:
-    """RAG 检索上下文：保存各子问题的检索结果"""
-
-    retrieval_question: str = ""
-    sub_question_evidence_list: list[SubQuestionEvidence] = field(default_factory=list)
-    retrieval_notes: list[str] = field(default_factory=list)
-    used_channels: set[str] = field(default_factory=set)
-
-    @property
-    def is_empty(self) -> bool:
-        return not self.sub_question_evidence_list or all(
-            not se.evidences for se in self.sub_question_evidence_list
-        )
-
-
-@dataclass
-class RetrievalChannelResult:
-    """单个检索通道的结果"""
-
-    channel_name: str
-    documents: list[Evidence] = field(default_factory=list)
-    duration_ms: int = 0
-    error_message: str = ""
-    recalled_count: int = 0
-    accepted_count: int = 0
-    avg_score: float = 0.0
-
-
-class RagRetrievalEngine:
-    """
-    双通道 RAG 检索引擎，包含：
-    - 子问题并行 + 通道并行
-    - EvidenceGate
-    - RRF 融合
-    - ParentBlock 提升
-    - Rerank
-    - 引用ID分配
-    - 留痕记录
-    """
+class RagRetrievalEngine(EvidenceGateMixin):
+    """双通道 RAG 检索引擎：子问题并行 + 通道并行 → EvidenceGate → RRF 融合 → ParentBlock 提升
+    → Rerank → 引用 ID 分配 → 留痕。"""
 
     def __init__(self, db=None) -> None:
         self.db = db
+        # mixin（engine_gates）读配置时走这里的缓存，保证 monkeypatch engine_module.settings 生效
+        self._settings = settings
 
     async def retrieve(self, plan: ExecutionPlan, tracer: Any = None) -> RagRetrievalContext:
         """完整检索流程入口。"""
@@ -92,50 +45,73 @@ class RagRetrievalEngine:
 
         plan = await DocumentRetrieveRequestFactory().build(plan)
 
-        retrieval_sub_qs = plan.retrieval_sub_questions
-        if retrieval_sub_qs:
-            sub_questions = [
-                SubQuestion(index=i, text=q, original=plan.original_question)
-                for i, q in enumerate(retrieval_sub_qs)
-            ]
-        elif plan.sub_questions:
+        if plan.sub_questions:
             sub_questions = plan.sub_questions
+        elif plan.retrieval_sub_questions:
+            sub_questions = [
+                SubQuestion(
+                    index=i,
+                    text=q,
+                    original=plan.original_question,
+                    tenant_id=plan.tenant_id,
+                    doc_ids=plan.retrieval_document_ids,
+                )
+                for i, q in enumerate(plan.retrieval_sub_questions)
+            ]
         else:
             sub_q = plan.retrieval_question or plan.original_question
-            sub_questions = [SubQuestion(index=0, text=sub_q, original=plan.original_question)]
+            sub_questions = [
+                SubQuestion(
+                    index=0,
+                    text=sub_q,
+                    original=plan.original_question,
+                    tenant_id=plan.tenant_id,
+                    doc_ids=plan.retrieval_document_ids,
+                )
+            ]
 
         # ── 子问题并行，每个有超时保护 ─────────────────────────────
         per_sub_timeout = max(settings.rag.sub_question_timeout_ms / 1000.0, 0.001)
 
         _collected_spans: list[SpanContext] = []
 
-        async def _retrieve_with_timeout(sq: SubQuestion, idx: int):
+        async def _retrieve_with_timeout(
+            sq: SubQuestion, idx: int
+        ) -> tuple[SubQuestionEvidence, list[str]]:
+            # 每个子问题用局部 notes，结束后按序号合并 —— 否则并行完成顺序会污染提示词顺序
+            local_notes: list[str] = []
             try:
-                return await asyncio.wait_for(
+                evidence = await asyncio.wait_for(
                     self._retrieve_one(
                         sq,
                         idx + 1,
                         plan,
                         context.used_channels,
-                        context.retrieval_notes,
+                        local_notes,
                         collected_spans_out=_collected_spans,
                         tracer=tracer,
                     ),
                     timeout=per_sub_timeout,
                 )
+                return evidence, local_notes
             except Exception as e:
                 # 体检 C5：静默降级可见化
                 from app.observability.metrics import DEGRADATION_TOTAL
 
-                DEGRADATION_TOTAL.labels(reason="sub_question_timeout").inc()
+                # P0-12：超时与异常要分开记账，且必须把结论写进 evidence.status，
+                # 否则下游只能看到"空证据"，把检索故障说成"知识库没资料"。
+                timed_out = isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                DEGRADATION_TOTAL.labels(
+                    reason="sub_question_timeout" if timed_out else "sub_question_error"
+                ).inc()
                 logger.warning(
-                    "子问题检索失败或超时，已自动忽略",
+                    "sub-question retrieval failed or timed out, ignored",
                     sub_question_index=idx + 1,
                     sub_question=sq.text[:50],
                     error=str(e),
                     exc_info=True,
                 )
-                context.retrieval_notes.append(f"子问题{idx + 1}检索失败或超时，已自动忽略。")
+                local_notes.append(f"子问题{idx + 1}检索失败或超时，已自动忽略。")
                 return SubQuestionEvidence(
                     sub_question=sq,
                     evidences=[],
@@ -143,10 +119,24 @@ class RagRetrievalEngine:
                     fused_candidate_count=0,
                     parent_candidate_count=0,
                     reranked_candidate_count=0,
-                )
+                    status="timeout" if timed_out else "error",
+                    error=(str(e) or type(e).__name__)[:500],
+                ), local_notes
 
-        tasks = [_retrieve_with_timeout(sq, i) for i, sq in enumerate(sub_questions)]
-        evidence_list = await asyncio.gather(*tasks)
+        max_concurrency = max(1, getattr(settings.rag, "sub_question_max_concurrency", 3))
+        semaphore = asyncio.Semaphore(max_concurrency)
+
+        async def _throttled_retrieve_with_timeout(
+            sq: SubQuestion, idx: int
+        ) -> tuple[SubQuestionEvidence, list[str]]:
+            async with semaphore:
+                return await _retrieve_with_timeout(sq, idx)
+
+        tasks = [_throttled_retrieve_with_timeout(sq, i) for i, sq in enumerate(sub_questions)]
+        gathered = await asyncio.gather(*tasks)
+        evidence_list = [item[0] for item in gathered]
+        for _, sub_notes in gathered:
+            context.retrieval_notes.extend(sub_notes)
 
         # 把并行阶段收集的 span 挂到 tracer 上（此时不再并发）
         if tracer and _collected_spans:
@@ -155,7 +145,7 @@ class RagRetrievalEngine:
 
         accepted_count = sum(1 for se in evidence_list if se.evidences)
         logger.info(
-            "RAG 检索完成",
+            "rag retrieval completed",
             retrieval_question=context.retrieval_question[:50],
             original_sub_count=len(sub_questions),
             accepted_sub_count=accepted_count,
@@ -178,17 +168,41 @@ class RagRetrievalEngine:
         base_question = (plan.rewritten_question or plan.original_question).strip()
         corrected = False
         for _ in range(max_rounds):
-            if not context.is_empty:
+            if await self._evidence_is_sufficient(base_question, context):
                 break
             rewritten = await self._rewrite_query(base_question)
             if not rewritten or rewritten == base_question:
                 break
             corrected = True
+            base_question = rewritten
+            # 这里覆盖而非追加子问题：本分支只在 context.is_empty（全部子问题零命中）时
+            # 进入，被替换的子问题并未产出任何证据，重跑它们纯属浪费检索成本。
+            # 但仍把"多子问题扇出被折叠为单查询"记入 note，让降级可见。
+            collapsed_sub_questions = len(plan.sub_questions)
             plan.retrieval_question = rewritten
             plan.retrieval_sub_questions = [rewritten]
+            from app.contracts import SubQuestion
+
+            plan.sub_questions = [
+                SubQuestion(
+                    index=0,
+                    text=rewritten,
+                    original=plan.original_question,
+                    tenant_id=plan.tenant_id,
+                    doc_ids=plan.retrieval_document_ids,
+                )
+            ]
+            previous_context = context
             context = await self.retrieve(plan, tracer=tracer)
+            if not previous_context.is_empty and not context.is_empty:
+                context = self._merge_corrective_context(previous_context, context)
+            folded = (
+                f"（原 {collapsed_sub_questions} 个子问题均无命中，已折叠为单查询）"
+                if collapsed_sub_questions > 1
+                else ""
+            )
             context.retrieval_notes.append(
-                f"检索证据不足，已按改写查询重查：{rewritten[:80]}"
+                f"检索证据不足，已按改写查询重查：{rewritten[:80]}{folded}"
             )
 
         if corrected:
@@ -199,6 +213,20 @@ class RagRetrievalEngine:
                 notes=context.retrieval_notes,
             )
         return context
+
+    async def _evidence_is_sufficient(self, question: str, context: RagRetrievalContext) -> bool:
+        """判定证据是否足以回答（JEV Noul），实现见 app/rag/corrective_stage.py。"""
+        return await corrective_stage.evidence_is_sufficient(question, context, settings=settings)
+
+    def _merge_corrective_context(
+        self, previous: RagRetrievalContext, fresh: RagRetrievalContext
+    ) -> RagRetrievalContext:
+        """把纠错重查的新证据并回上一轮上下文，实现见 app/rag/corrective_stage.py。"""
+        return corrective_stage.merge_corrective_context(
+            previous,
+            fresh,
+            assign_reference_ids=self._assign_reference_ids,
+        )
 
     async def _rewrite_query(self, question: str) -> str:
         """复用查询改写服务，强制改写为更利于检索的形式。"""
@@ -223,12 +251,22 @@ class RagRetrievalEngine:
         collected_spans_out: list[SpanContext] | None = None,
         tracer: Any = None,
     ) -> SubQuestionEvidence:
-        """单个子问题的完整检索管道。"""
+        """单个子问题的完整检索管道。
+
+        纯计算段（自适应截断 / RRF 权重 / 留痕汇总 / 通道 span 换算）见
+        app/rag/retrieve_stage.py；这里只编排协作对象与打点顺序。
+        """
         trace_id = tracer.trace_id if tracer else ""
         parent_span_id = tracer.current_span_id if tracer else None
 
+        # 查询画像：规则层纯函数，无 IO。下游据此决定融合算法与通道权重。
+        from app.rag.query_profile import build_query_profile
+
+        profile = build_query_profile(sub_q.text)
+
         raw_results = await self._parallel_channel_retrieve(sub_q, sub_question_index, notes)
         if not raw_results:
+            # 两个检索通道都没启用 ⇒ 检索能力不可用，属于故障而非"知识库没资料"
             return SubQuestionEvidence(
                 sub_question=sub_q,
                 evidences=[],
@@ -236,29 +274,16 @@ class RagRetrievalEngine:
                 fused_candidate_count=0,
                 parent_candidate_count=0,
                 reranked_candidate_count=0,
+                status="error",
+                error="向量通道与关键词通道均未启用，无法执行检索",
             )
 
-        # ── 创建通道 span（使用预录制的 timing）────────────────────
-        for r in raw_results:
-            if collected_spans_out is not None:
-                ended_at = datetime.now(UTC)
-                sp = SpanContext(
-                    span_id=next_id_str(),
-                    trace_id=trace_id,
-                    parent_span_id=parent_span_id,
-                    kind=SpanKind.CHANNEL,
-                    name=f"{r.channel_name}_channel",
-                    status=SpanStatus.ERROR if r.error_message else SpanStatus.OK,
-                    started_at=ended_at - timedelta(milliseconds=r.duration_ms),
-                    ended_at=ended_at,
-                    duration_ms=r.duration_ms,
-                    metadata={
-                        "recalled": r.recalled_count,
-                        "accepted": r.accepted_count,
-                        "avg_score": r.avg_score,
-                    },
+        if collected_spans_out is not None:
+            collected_spans_out.extend(
+                retrieve_stage.channel_spans(
+                    raw_results, trace_id=trace_id, parent_span_id=parent_span_id
                 )
-                collected_spans_out.append(sp)
+            )
 
         channel_results = [self._apply_evidence_gate(r) for r in raw_results]
         for result in channel_results:
@@ -272,33 +297,21 @@ class RagRetrievalEngine:
             (r.documents for r in channel_results if r.channel_name == "keyword"), []
         )
 
-        # ── 查询自适应 Top-k 截断（调研 P2，默认关）─────────────
-        _adaptive_k_settings = getattr(settings, "adaptive_k", None)
-        if _adaptive_k_settings is not None and _adaptive_k_settings.enabled:
-            from app.rag.adaptive_k import adaptive_truncate
-
-            ak = _adaptive_k_settings
-            vector_accepted = adaptive_truncate(
-                vector_accepted, ak.min_k, ak.max_k, ak.ratio_threshold
-            )
-            keyword_accepted = adaptive_truncate(
-                keyword_accepted, ak.min_k, ak.max_k, ak.ratio_threshold
-            )
-            logger.debug(
-                "adaptive-k truncation",
-                vector=len(vector_accepted),
-                keyword=len(keyword_accepted),
-            )
-
         # ── RRF 融合 ───────────────────────────────────────────
         rrf_started_at = datetime.now(UTC)
         t_rrf = time.monotonic()
-        merged = rrf_fusion(vector_accepted, keyword_accepted)[: settings.rag.candidate_top_k]
+        merged = retrieve_stage.fuse_channels(
+            vector_accepted,
+            keyword_accepted,
+            sub_q.text,
+            settings=settings,
+            profile=profile,
+        )
         rrf_duration_ms = int((time.monotonic() - t_rrf) * 1000)
         if collected_spans_out is not None:
             collected_spans_out.append(
                 SpanContext(
-                    span_id=next_id_str(),
+                    span_id=new_span_id(),
                     trace_id=trace_id,
                     parent_span_id=parent_span_id,
                     kind=SpanKind.PIPELINE,
@@ -315,38 +328,17 @@ class RagRetrievalEngine:
                 )
             )
 
-        # ── ParentBlock 提升 ────────────────────────────────────
-        parent_started_at = datetime.now(UTC)
-        t_parent = time.monotonic()
-        parent_candidates = await ParentBlockElevator().elevate(merged, session=self.db)
-        parent_duration_ms = int((time.monotonic() - t_parent) * 1000)
-        if collected_spans_out is not None:
-            collected_spans_out.append(
-                SpanContext(
-                    span_id=next_id_str(),
-                    trace_id=trace_id,
-                    parent_span_id=parent_span_id,
-                    kind=SpanKind.PIPELINE,
-                    name="parent_block",
-                    status=SpanStatus.OK,
-                    started_at=parent_started_at,
-                    ended_at=parent_started_at + timedelta(milliseconds=parent_duration_ms),
-                    duration_ms=parent_duration_ms,
-                    metadata={"input": len(merged), "output": len(parent_candidates)},
-                )
-            )
-
-        # ── Rerank ─────────────────────────────────────────────
+        # ── Rerank (在子块粒度上重排，避免 Parent 大块物理截断与注意力稀释) ────
         rerank_started_at = datetime.now(UTC)
         t_rerank = time.monotonic()
         reranked = await self._maybe_rerank(
-            sub_q.text, parent_candidates, sub_question_index, notes, used_channels
+            sub_q.text, merged, sub_question_index, notes, used_channels
         )
         rerank_duration_ms = int((time.monotonic() - t_rerank) * 1000)
         if collected_spans_out is not None:
             collected_spans_out.append(
                 SpanContext(
-                    span_id=next_id_str(),
+                    span_id=new_span_id(),
                     trace_id=trace_id,
                     parent_span_id=parent_span_id,
                     kind=SpanKind.RETRIEVAL,
@@ -355,11 +347,41 @@ class RagRetrievalEngine:
                     started_at=rerank_started_at,
                     ended_at=rerank_started_at + timedelta(milliseconds=rerank_duration_ms),
                     duration_ms=rerank_duration_ms,
-                    metadata={"input": len(parent_candidates), "output": len(reranked)},
+                    metadata={"input": len(merged), "output": len(reranked)},
                 )
             )
 
-        final_docs = self._apply_rerank_filter_and_topk(reranked)
+        reranked_filtered = self._apply_rerank_filter(reranked)
+
+        # ── ParentBlock 提升 (将经过精排重选的子块聚合提升为父块) ──────────────
+        parent_started_at = datetime.now(UTC)
+        t_parent = time.monotonic()
+        parent_candidates = await ParentBlockElevator().elevate(reranked_filtered, session=self.db)
+        parent_duration_ms = int((time.monotonic() - t_parent) * 1000)
+        if collected_spans_out is not None:
+            collected_spans_out.append(
+                SpanContext(
+                    span_id=new_span_id(),
+                    trace_id=trace_id,
+                    parent_span_id=parent_span_id,
+                    kind=SpanKind.PIPELINE,
+                    name="parent_block",
+                    status=SpanStatus.OK,
+                    started_at=parent_started_at,
+                    ended_at=parent_started_at + timedelta(milliseconds=parent_duration_ms),
+                    duration_ms=parent_duration_ms,
+                    metadata={"input": len(reranked_filtered), "output": len(parent_candidates)},
+                )
+            )
+
+        # ── 父块级重排（实验，默认关）──────────────────────────────
+        # 子块级重排打分的文本 ≠ 最终喂给 LLM 的父块文本；这一步在提升之后再
+        # 按"模型真正看到的文本"打一次分，把两者对齐。
+        parent_candidates = await self._maybe_rerank_parents(
+            sub_q.text, parent_candidates, sub_question_index, notes
+        )
+
+        final_docs = parent_candidates[: settings.rag.final_top_k]
 
         self._mark_selection(final_docs, sub_question_index, channel_results, notes)
         self._record_empty_retrieval_metrics(
@@ -372,88 +394,57 @@ class RagRetrievalEngine:
             sub_q,
         )
 
+        evidence_status, evidence_error = self._classify_evidence_status(final_docs, raw_results)
+
+        channel_trace = retrieve_stage.summarize_stages(
+            final_docs=final_docs,
+            raw_results=raw_results,
+            vector_accepted=vector_accepted,
+            keyword_accepted=keyword_accepted,
+            merged=merged,
+            reranked=reranked,
+            reranked_filtered=reranked_filtered,
+            parent_candidates=parent_candidates,
+            profile=profile,
+        )
+
         return SubQuestionEvidence(
             sub_question=sub_q,
             evidences=final_docs,
-            channel_trace={
-                "vector_recalled": len(
-                    next((r.documents for r in raw_results if r.channel_name == "vector"), [])
-                ),
-                "keyword_recalled": len(
-                    next((r.documents for r in raw_results if r.channel_name == "keyword"), [])
-                ),
-                "vector_accepted": len(vector_accepted),
-                "keyword_accepted": len(keyword_accepted),
-                "fused": len(merged),
-                "parent": len(parent_candidates),
-                "reranked": len(reranked),
-            },
+            channel_trace=channel_trace,
             fused_candidate_count=len(merged),
-            parent_candidate_count=len(parent_candidates),
             reranked_candidate_count=len(reranked),
+            parent_candidate_count=len(parent_candidates),
+            status=evidence_status,
+            error=evidence_error,
         )
 
     async def _parallel_channel_retrieve(
         self, sub_q: SubQuestion, sub_question_index: int, notes: list[str]
     ) -> list[RetrievalChannelResult]:
-        from app.rag.channels.keyword import KeywordRetrievalChannel
-        from app.rag.channels.vector import VectorRetrievalChannel
+        """并行跑启用的检索通道，实现见 app/rag/channel_stage.py。"""
+        return await channel_stage.retrieve_parallel_channels(
+            sub_q,
+            sub_question_index,
+            notes,
+            settings=settings,
+        )
 
-        vector_channel = VectorRetrievalChannel()
-        keyword_channel = KeywordRetrievalChannel()
-        channel_timeout = max(settings.rag.channel_timeout_ms / 1000.0, 0.001)
-
-        async def _channel_retrieve(channel_fn, channel_name: str) -> RetrievalChannelResult:
-            started_at = time.monotonic()
-            docs: list[Evidence] = []
-            error_message = ""
-            try:
-                docs = await asyncio.wait_for(channel_fn(sub_q), timeout=channel_timeout)
-            except Exception as e:
-                # 体检 C5：静默降级可见化
-                from app.observability.metrics import DEGRADATION_TOTAL
-
-                DEGRADATION_TOTAL.labels(reason="retrieval_channel_failed").inc()
-                logger.warning(
-                    "检索通道失败",
-                    sub_question_index=sub_question_index,
-                    sub_question=sub_q.text[:50],
-                    channel=channel_name,
-                    error=str(e),
-                    exc_info=True,
-                )
-                notes.append(
-                    f"子问题{sub_question_index}通道[{channel_name}]检索失败或超时，已自动降级。"
-                )
-                error_message = str(e)
-
-            elapsed_ms = int((time.monotonic() - started_at) * 1000)
-            scores = [
-                e.original_score or e.score or 0.0
-                for e in docs
-                if e.original_score is not None or e.score is not None
-            ]
-            avg_score = sum(scores) / len(scores) if scores else 0.0
-
-            state = "error" if error_message else "success"
-            RETRIEVAL_CHANNEL_TOTAL.labels(channel=channel_name, state=state).inc()
-            RETRIEVAL_CHANNEL_DURATION.labels(channel=channel_name).observe(elapsed_ms / 1000.0)
-
-            return RetrievalChannelResult(
-                channel_name=channel_name,
-                documents=docs,
-                duration_ms=elapsed_ms,
-                error_message=error_message,
-                recalled_count=len(docs),
-                accepted_count=len(docs),
-                avg_score=round(avg_score, 4),
-            )
-
-        channel_tasks = [_channel_retrieve(vector_channel.retrieve, "vector")]
-        if settings.rag.keyword_channel_enabled:
-            channel_tasks.append(_channel_retrieve(keyword_channel.retrieve, "keyword"))
-
-        return await asyncio.gather(*channel_tasks) if channel_tasks else []
+    async def _maybe_rerank_parents(
+        self,
+        query: str,
+        parents: list[Evidence],
+        sub_question_index: int,
+        notes: list[str],
+    ) -> list[Evidence]:
+        """父块级重排（实验开关，默认关），实现见 app/rag/rerank_stage.py。"""
+        return await rerank_stage.rerank_parents(
+            query,
+            parents,
+            settings=settings,
+            notes=notes,
+            sub_question_index=sub_question_index,
+        )
 
     async def _maybe_rerank(
         self,
@@ -463,34 +454,17 @@ class RagRetrievalEngine:
         notes: list[str],
         used_channels: set[str],
     ) -> list[Evidence]:
-        if not settings.rerank.enabled or len(candidates) <= 1:
-            return candidates
-        try:
-            from app.rag.reranker import Reranker
-
-            reranked = await Reranker().rerank(query, candidates)
-            self._mark_used_channel(used_channels, "rerank")
-            return reranked
-        except Exception as e:
-            logger.warning(
-                "rerank 失败，降级为跳过重排",
-                sub_question_index=sub_question_index,
-                error=str(e),
-                exc_info=True,
-            )
-            notes.append(f"子问题{sub_question_index}重排失败，已降级跳过。")
-            return candidates
-
-    def _apply_rerank_filter_and_topk(self, docs: list[Evidence]) -> list[Evidence]:
-        min_rerank = settings.rag.rerank_min_score or 0.0
-        if min_rerank > 0 and any(e.rerank_score is not None for e in docs):
-            filtered = [e for e in docs if (e.rerank_score or 1.0) >= min_rerank]
-            # 兜底：阈值语义失效（该查询整体低分区间）时保留最高分 top-1，
-            # 避免空证据导致拒答（实证："请假"类查询相关块仅 0.05-0.17）
-            docs = filtered or sorted(
-                docs, key=lambda e: e.rerank_score or 0.0, reverse=True
-            )[:1]
-        return docs[: settings.rag.final_top_k]
+        """子块级重排（条件跳过 + rank-1 保护），实现见 app/rag/rerank_stage.py。"""
+        return await rerank_stage.rerank_children(
+            query,
+            candidates,
+            settings=settings,
+            notes=notes,
+            sub_question_index=sub_question_index,
+            used_channels=used_channels,
+            resolve_score=self._resolve_score,
+            mark_channel=self._mark_used_channel,
+        )
 
     def _mark_selection(
         self,
@@ -508,6 +482,27 @@ class RagRetrievalEngine:
             + "，".join(f"{r.channel_name}={len(r.documents)}" for r in channel_results)
             + f"，final={len(final_docs)}"
         )
+
+    @staticmethod
+    def _classify_evidence_status(
+        final_docs: list[Evidence],
+        raw_results: list[RetrievalChannelResult],
+    ) -> tuple[str, str | None]:
+        """判定子问题检索结论，区分"检索故障"与"真的零命中"。
+
+        - ok：拿到证据；或两个通道都正常返回、确实没有召回（真零命中）
+        - gated：召回到了候选，但全部被证据闸门/阈值过滤（仍属真零命中）
+        - error：通道报错（异常/超时/通道内部吞掉的错误），检索链路故障
+        """
+        if final_docs:
+            return "ok", None
+        failed = [r for r in raw_results if r.error_message]
+        if failed:
+            detail = "；".join(f"{r.channel_name}: {r.error_message}" for r in failed)
+            return "error", detail[:500]
+        if not any(r.documents for r in raw_results):
+            return "ok", None
+        return "gated", None
 
     def _record_empty_retrieval_metrics(
         self,
@@ -542,56 +537,6 @@ class RagRetrievalEngine:
             merged_count=len(merged),
             final_count=len(final_docs),
         )
-
-    def _resolve_score(self, evidence: Evidence) -> float | None:
-        """解析得分：优先 original_score，其次 score；null-safe。"""
-        if evidence.original_score is not None:
-            return evidence.original_score
-        if evidence.score is not None:
-            return evidence.score
-        return None
-
-    def _apply_evidence_gate(self, result: RetrievalChannelResult) -> RetrievalChannelResult:
-        """证据闸门过滤：排除 null 得分的低质量文档。"""
-        if not result.documents:
-            return result
-
-        doc_scores = [(e, self._resolve_score(e)) for e in result.documents]
-
-        for e, score in doc_scores:
-            if score is None or score < settings.rag.min_vector_similarity:
-                e.gate_passed = False
-
-        if result.channel_name == "vector":
-            filtered = [
-                e
-                for e, score in doc_scores
-                if score is not None and score >= settings.rag.min_vector_similarity
-            ]
-            return RetrievalChannelResult(channel_name=result.channel_name, documents=filtered)
-
-        if result.channel_name == "keyword":
-            valid_scores = [score for _, score in doc_scores if score is not None]
-            top_score = max(valid_scores, default=None)
-            if top_score is None or top_score <= 0:
-                return result
-            floor = top_score * max(0.0, settings.rag.keyword_score_ratio)
-            filtered = [e for e, score in doc_scores if score is not None and score >= floor]
-            return RetrievalChannelResult(channel_name=result.channel_name, documents=filtered)
-
-        return result
-
-    @staticmethod
-    def _build_unique_key(ev: Evidence) -> str:
-        """构建去重键（委托到 assembly.py 的 _unique_key 避免重复）"""
-        from app.rag.assembly import PromptAssemblyService
-
-        return PromptAssemblyService._unique_key(ev)
-
-    @staticmethod
-    def _mark_used_channel(used_channels: set[str], channel: str) -> None:
-        """标记已使用通道（set 天然去重）"""
-        used_channels.add(channel)
 
     def _assign_reference_ids(self, evidence_list: list[SubQuestionEvidence]) -> None:
         """跨子问题分配引用 ID，保证一个唯一 key 只对应一个 ID。"""

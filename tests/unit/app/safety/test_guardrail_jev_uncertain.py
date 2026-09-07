@@ -23,36 +23,9 @@ from app.orchestrator.guardrails import (
 )
 from app.safety.enums import SafetyMode
 from app.safety.exceptions import CircuitBreakerException
+from tests.fakes import FakeLLMClient
 
 # ── 测试替身 ────────────────────────────────────────────────────────────────
-
-
-class FakeResponse:
-    def __init__(self, content):
-        self.choices = [types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
-
-
-class FakeClient:
-    """LLM 通道替身：记录被调用次数，用来断言"是否真的升级到 LLM"。"""
-
-    def __init__(self, content=None, error=None):
-        self.content = content
-        self.error = error
-        self.calls = 0
-
-    @property
-    def chat(self):
-        return self
-
-    @property
-    def completions(self):
-        return self
-
-    async def create(self, **kwargs):
-        self.calls += 1
-        if self.error:
-            raise self.error
-        return FakeResponse(self.content)
 
 
 class FakeInputFilter:
@@ -107,7 +80,7 @@ def _semantic_unavailable_count():
 
 def _fallback_client():
     """默认 LLM 替身：被调用即抛错，用来暴露"不该走 LLM"的回归。"""
-    return FakeClient(error=RuntimeError("LLM should not be called"))
+    return FakeLLMClient(error=RuntimeError("LLM should not be called"))
 
 
 def _service(monkeypatch, settings_obj, client=None):
@@ -115,9 +88,7 @@ def _service(monkeypatch, settings_obj, client=None):
         guardrails_module, "SafetyInputFilter", lambda settings=None, **kwargs: FakeInputFilter()
     )
     monkeypatch.setattr(guardrails_module, "settings", settings_obj)
-    monkeypatch.setattr(
-        guardrails_module, "get_chat_client", lambda: client or _fallback_client()
-    )
+    monkeypatch.setattr(guardrails_module, "get_chat_client", lambda: client or _fallback_client())
     return IntentGuardrailService()
 
 
@@ -134,9 +105,7 @@ class TestDefaultFailDirection:
     async def test_jev_uncertain_blocks_without_llm_guardrail(self, monkeypatch):
         """灰区 + LLM 开关关 → 必须拒绝，不能 is_safe=True。"""
         _patch_jev(monkeypatch, answers=_uncertain_answers())
-        svc = _service(
-            monkeypatch, make_settings(mode=SafetyMode.FAIL_CLOSE, llm_guardrail=False)
-        )
+        svc = _service(monkeypatch, make_settings(mode=SafetyMode.FAIL_CLOSE, llm_guardrail=False))
         before = _semantic_unavailable_count()
         verdict = await svc.evaluate("询问某人薪资")
         assert verdict.is_safe is False
@@ -184,32 +153,30 @@ class TestConfiguredFailDirection:
     async def test_fail_open_policy_passes(self, monkeypatch):
         """policy=fail_open 是显式选择：即使 LLM 护栏开着也不升级（不误伤可用性）。"""
         _patch_jev(monkeypatch, answers=_uncertain_answers())
-        client = FakeClient(content=json.dumps({"action": "block", "reason": "越权"}))
+        client = FakeLLMClient(content=json.dumps({"action": "block", "reason": "越权"}))
         svc = _service(
             monkeypatch,
-            make_settings(
-                mode=SafetyMode.FAIL_CLOSE, llm_guardrail=True, policy="fail_open"
-            ),
+            make_settings(mode=SafetyMode.FAIL_CLOSE, llm_guardrail=True, policy="fail_open"),
             client,
         )
         before = _semantic_unavailable_count()
         verdict = await svc.evaluate("询问某人薪资")
         assert verdict.is_safe is True
-        assert client.calls == 0
+        assert client.call_count == 0
         assert _semantic_unavailable_count() == before + 1
 
     @pytest.mark.asyncio
     async def test_llm_guardrail_enabled_escalates_by_default(self, monkeypatch):
         """LLM 护栏开着时，默认 policy 仍应升级到 LLM（保留原有 cascade 行为）。"""
         _patch_jev(monkeypatch, answers=_uncertain_answers())
-        client = FakeClient(content=json.dumps({"action": "block", "reason": "越权"}))
+        client = FakeLLMClient(content=json.dumps({"action": "block", "reason": "越权"}))
         svc = _service(
             monkeypatch,
             make_settings(mode=SafetyMode.FAIL_CLOSE, llm_guardrail=True),
             client,
         )
         verdict = await svc.evaluate("询问某人薪资")
-        assert client.calls == 1
+        assert client.call_count == 1
         assert verdict.is_safe is False
         assert verdict.block_reason == "越权"
 
@@ -217,7 +184,7 @@ class TestConfiguredFailDirection:
     async def test_escalate_policy_runs_llm_even_if_routine_switch_off(self, monkeypatch):
         """policy=escalate_llm：即使日常 LLM 护栏关闭也必须升级（warning 文案承诺的那条路）。"""
         _patch_jev(monkeypatch, answers=_uncertain_answers())
-        client = FakeClient(content=json.dumps({"action": "block", "reason": "越权"}))
+        client = FakeLLMClient(content=json.dumps({"action": "block", "reason": "越权"}))
         svc = _service(
             monkeypatch,
             make_settings(mode=SafetyMode.FAIL_CLOSE, llm_guardrail=False, policy="escalate_llm"),
@@ -225,7 +192,7 @@ class TestConfiguredFailDirection:
         )
         before = _semantic_unavailable_count()
         verdict = await svc.evaluate("询问某人薪资")
-        assert client.calls == 1
+        assert client.call_count == 1
         assert verdict.is_safe is False
         assert verdict.block_reason == "越权"
         assert _semantic_unavailable_count() == before + 1
@@ -233,7 +200,7 @@ class TestConfiguredFailDirection:
     @pytest.mark.asyncio
     async def test_escalate_falls_back_to_fail_closed_when_llm_also_fails(self, monkeypatch):
         _patch_jev(monkeypatch, answers=_uncertain_answers())
-        client = FakeClient(error=RuntimeError("llm down"))
+        client = FakeLLMClient(error=RuntimeError("llm down"))
         svc = _service(
             monkeypatch,
             make_settings(mode=SafetyMode.FAIL_CLOSE, llm_guardrail=False, policy="escalate_llm"),
