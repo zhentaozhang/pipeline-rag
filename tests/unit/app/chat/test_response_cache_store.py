@@ -11,34 +11,7 @@ from __future__ import annotations
 import pytest
 
 import app.chat.response_cache as rc
-
-
-class _FakeResult:
-    def __init__(self, row):
-        self._row = row
-
-    def first(self):
-        return self._row
-
-
-class _FakeDb:
-    """最小 SQL 替身：只回答"是否存在 exchange 行"这一类查询。
-
-    - 不带排除条件的查询 → any_history（本轮 exchange 已落库时恒为 True）
-    - 带 != 排除条件的查询 → prior_history（本轮之前是否还有别的 exchange）
-    """
-
-    def __init__(self, *, any_history: bool = False, prior_history: bool = False):
-        self.any_history = any_history
-        self.prior_history = prior_history
-        self.statements: list[str] = []
-
-    async def execute(self, stmt):
-        sql = str(stmt)
-        self.statements.append(sql)
-        if "!=" in sql:
-            return _FakeResult((1,) if self.prior_history else None)
-        return _FakeResult((2,) if self.any_history else None)
+from tests.fakes import FakeResult, FakeSession
 
 
 class _FakeRedis:
@@ -62,6 +35,27 @@ class _FakeRedis:
 
 def skip_count(reason: str) -> float:
     return rc._STORE_SKIPPED.labels(reason=reason)._value.get()
+
+
+class _FakeDb(FakeSession):
+    """最小 SQL 替身：只回答"是否存在 exchange 行"这一类查询。
+
+    - 不带排除条件的查询 → any_history（本轮 exchange 已落库时恒为 True）
+    - 带 != 排除条件的查询 → prior_history（本轮之前是否还有别的 exchange）
+    """
+
+    def __init__(self, *, any_history: bool = False, prior_history: bool = False) -> None:
+        super().__init__()
+        self.any_history = any_history
+        self.prior_history = prior_history
+        self.statements: list[str] = []
+
+    async def execute(self, stmt):  # type: ignore[override]
+        sql = str(stmt)
+        self.statements.append(sql)
+        if "!=" in sql:
+            return FakeResult(row=(1,) if self.prior_history else None)
+        return FakeResult(row=(2,) if self.any_history else None)
 
 
 @pytest.mark.asyncio
@@ -99,7 +93,7 @@ async def test_store_writes_when_no_exchange_row_at_all(monkeypatch):
     """没有任何 exchange 行（落库失败/延迟）⇒ 仍可写缓存，且不必再查排除条件。"""
     redis = _FakeRedis()
     monkeypatch.setattr(rc, "get_redis", lambda: redis)
-    db = _FakeDb(any_history=False)
+    db = _FakeDb()
 
     await rc.store(db, "c1", "问题", "auto", [], ['data: {"type": "done"}'], "答案")
 
@@ -134,9 +128,7 @@ async def test_store_uses_explicit_exchange_id_without_latest_query(monkeypatch)
 
     monkeypatch.setattr(rc, "latest_exchange_id", _boom)
 
-    await rc.store(
-        db, "c1", "问题", "auto", [], ['data: {"type": "done"}'], "答案", exchange_id=7
-    )
+    await rc.store(db, "c1", "问题", "auto", [], ['data: {"type": "done"}'], "答案", exchange_id=7)
     assert redis.sets
     assert any("!=" in sql for sql in db.statements)
 
