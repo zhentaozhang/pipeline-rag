@@ -18,6 +18,7 @@ from app.common.enums import (
 )
 from app.common.exceptions import PipelineRAGBaseException
 from app.manage.service import document_service
+from tests.fakes import FakeSession as _FakeDb
 
 DOC_UUID = "0192f0c8-7f0a-7d3b-9f39-5a1f0d5c1e77"
 
@@ -32,41 +33,14 @@ class _FakeUploadFile:
         return self._content
 
 
-class _FakeResult:
-    def __init__(self, rows: list[Any] | None = None) -> None:
-        self._rows = rows or []
-
-    def scalars(self) -> _FakeResult:
-        return self
-
-    def first(self) -> Any:
-        return self._rows[0] if self._rows else None
-
-
-class _FakeDb:
-    def __init__(self) -> None:
-        self.added: list[Any] = []
-        self.commits = 0
-
-    def add(self, obj: Any) -> None:
-        self.added.append(obj)
-
-    async def flush(self) -> None:
-        return None
-
-    async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> _FakeResult:
-        return _FakeResult()
-
-    async def commit(self) -> None:
-        self.commits += 1
-
-
 async def _fake_scope(_db: Any, _code: str) -> None:
     return None
 
 
 async def _fake_upload(*args: Any, **kwargs: Any) -> SimpleNamespace:
-    return SimpleNamespace(bucket_name="docs", object_name="docs/report.txt", object_url="http://minio/x")
+    return SimpleNamespace(
+        bucket_name="docs", object_name="docs/report.txt", object_url="http://minio/x"
+    )
 
 
 async def _fake_save_log(*args: Any, **kwargs: Any) -> None:

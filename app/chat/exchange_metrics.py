@@ -1,12 +1,4 @@
-"""exchange 级指标的统一收尾。
-
-背景（docs/backend-pipeline-audit.md 0.1#3）：
-ACTIVE_EXCHANGES.inc() 在 execute_stream 入口必达，而对应的 dec() 原本落在
-yield DONE 之后、且提前 return 分支（turn_stopped）完全跳过 —— 于是 Gauge 只增不减。
-
-这里把「计数与减 Gauge」收敛成一个幂等调用，由 finally 保证执行：
-同一轮 exchange 无论正常结束、提前 return、异常还是生成器被关闭，都只减一次。
-"""
+"""exchange 级指标的统一收尾：计数与减 Gauge 合成一个幂等调用，由 finally 保证只减一次。"""
 
 from __future__ import annotations
 

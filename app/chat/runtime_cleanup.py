@@ -1,12 +1,4 @@
-"""一轮对话的运行时资源收尾：注册表 + 会话租约。
-
-背景（docs/backend-pipeline-audit.md 0.1#2）：unregister 与 release 原先写在
-finalize_stream 函数末尾，既不在 finally 内，前面又有两处裸 IO（标题查询 / tracer flush），
-任一处抛错就会永久跳过释放；而 _renew_loop 会持续续期，使该会话此后永远返回
-"该会话当前正在执行中"。
-
-这里收敛成幂等、永不抛出的收尾函数，供 finalize 与 stream 兜底各调用一次。
-"""
+"""一轮对话的运行时资源收尾：注册表注销 + 会话租约释放（幂等、永不抛）。"""
 
 from __future__ import annotations
 
