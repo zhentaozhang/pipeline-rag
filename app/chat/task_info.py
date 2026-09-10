@@ -33,6 +33,7 @@ class ChatTaskInfo(BaseModel):
     question: str
     start_time: datetime = Field(default_factory=lambda: datetime.now(UTC))
     plan: ExecutionPlan | None = None
+    user_key: str | None = None  # P3 扩展：用户级事实记忆维度（渠道身份，如飞书 open_id）
 
     # ── 核心辨识字段 ────────────────────────────────────────────────────
     exchange_id: int | None = None
@@ -69,6 +70,9 @@ class ChatTaskInfo(BaseModel):
 
     # ── 性能指标 ────────────────────────────────────────────────────────
     _first_response_time_ms: int = 0
+
+    # ── P1-c：与质量自审并发预跑的引用校验任务 ───────────────────────────
+    _citation_task: Any | None = None
 
     # ── 终态保护 ────────────────────────────────────────────────────────
     finalized: bool = False
