@@ -2,13 +2,15 @@
 
 import pytest
 
-from app.chat.schema import ExecutionPlan, SubPlan
 from app.common.enums import ExecutionMode
+from app.contracts import ExecutionPlan, SubPlan
 from app.executors.parallel_executor import _topological_layers
 
 
 def _sp(id: str, depends_on: list[str] | None = None) -> SubPlan:
-    return SubPlan(id=id, mode=ExecutionMode.RAG_CHAT, question=f"问题{id}", depends_on=depends_on or [])
+    return SubPlan(
+        id=id, mode=ExecutionMode.RAG_CHAT, question=f"问题{id}", depends_on=depends_on or []
+    )
 
 
 class TestTopologicalLayers:
@@ -55,15 +57,24 @@ class TestExecuteEmptyPlan:
         task = ChatTaskInfo(conversation_id="conv-1", question="q")
         executor = ParallelExecutor(db=None, task=task, registry=None)
 
-        chunks = [chunk async for chunk in executor.execute(ExecutionPlan(
-            mode=ExecutionMode.MULTI_AGENT,
-            original_question="q",
-            rewritten_question="q",
-        ))]
+        chunks = [
+            chunk
+            async for chunk in executor.execute(
+                ExecutionPlan(
+                    mode=ExecutionMode.MULTI_AGENT,
+                    original_question="q",
+                    rewritten_question="q",
+                )
+            )
+        ]
 
+        # B2-1：空 sub_plans 不再是"模型说无需并行"，而是分解失败的降级回答，
+        # 必须标记 degraded（否则这一轮会被当成功回答写进记忆）。
         assert len(chunks) == 1
-        assert "无需并行处理" in chunks[0]
+        assert "降级" in chunks[0]
         assert "data: " in chunks[0]
+        assert task.degraded is True
+        assert "parallel_plans_missing" in task.degradation_reasons
 
     async def test_cyclic_dependency_emits_error_event_without_workers(self):
         from app.chat.task_info import ChatTaskInfo
