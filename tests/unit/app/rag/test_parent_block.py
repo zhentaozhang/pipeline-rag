@@ -3,16 +3,18 @@ import types
 import pytest
 
 import app.rag.parent_block as parent_block_module
-from app.chat.schema import Evidence
+from app.contracts import Evidence
 from app.rag.parent_block import ParentBlockElevator
 
 
 def make_rag_settings(parent_evidence_max_chars=0):
-    return types.SimpleNamespace(rag=types.SimpleNamespace(parent_evidence_max_chars=parent_evidence_max_chars))
+    return types.SimpleNamespace(
+        rag=types.SimpleNamespace(parent_evidence_max_chars=parent_evidence_max_chars)
+    )
 
 
 class FakeSession:
-    """按 SQL 文本分派：第一查 parent_block_id，第二查 chunk_text"""
+    """按 SQL 文本分派：第一查 parent_block_id，第二查 parent_text / chunk_text"""
 
     def __init__(self, child_rows, parent_rows):
         self.child_rows = child_rows
@@ -24,7 +26,7 @@ class FakeSession:
         self.queries.append(sql)
         if "parent_block_id" in sql:
             return types.SimpleNamespace(all=lambda: list(self.child_rows))
-        if "chunk_text" in sql:
+        if "parent_text" in sql or "chunk_text" in sql:
             return types.SimpleNamespace(all=lambda: list(self.parent_rows))
         return types.SimpleNamespace(all=lambda: [])
 
@@ -45,14 +47,19 @@ def child_row(chunk_id, parent_id):
 
 
 def parent_row(parent_id, text, path=None):
-    return types.SimpleNamespace(id=parent_id, chunk_text=text, section_path=path)
+    return types.SimpleNamespace(id=parent_id, parent_text=text, chunk_text=text, section_path=path)
+
+
+@pytest.fixture(autouse=True)
+def _reset_parent_cache():
+    parent_block_module.clear_parent_block_cache()
+    yield
+    parent_block_module.clear_parent_block_cache()
 
 
 @pytest.fixture
 def elevator(monkeypatch):
-    monkeypatch.setattr(
-        parent_block_module, "settings", make_rag_settings()
-    )
+    monkeypatch.setattr(parent_block_module, "settings", make_rag_settings())
     return ParentBlockElevator()
 
 
@@ -142,12 +149,17 @@ class TestElevate:
             [child_row("c1", "p1"), child_row("c2", "p1"), child_row("c3", "p2")],
             [parent_row("p1", "父块一"), parent_row("p2", "父块二")],
         )
-        result = await elevator.elevate([ev("c1", score=0.5), ev("c2", score=0.9), ev("c3", score=0.7)], session)
-        assert len(result) == 2
+        result = await elevator.elevate(
+            [ev("c1", score=0.5), ev("c2", score=0.9), ev("c3", score=0.7)], session
+        )
+        # B2-6：同一父块命中的多个子块不再只留 rank-1——c1/c2 同属 p1，
+        # c2 拿到父块全文，c1 作为同父块的次高命中保留（带章节路径、不重复父块全文）。
+        assert len(result) == 3
         by_id = {e.chunk_id: e for e in result}
-        assert set(by_id) == {"c2", "c3"}
+        assert set(by_id) == {"c1", "c2", "c3"}
         assert by_id["c2"].content == "父块一"
         assert by_id["c3"].content == "父块二"
+        assert by_id["c1"].parent_block_id == by_id["c2"].parent_block_id
 
     @pytest.mark.asyncio
     async def test_child_without_parent_kept(self, elevator):
@@ -175,9 +187,7 @@ class TestElevate:
             [child_row("c1", "p1"), child_row("c3", "p2")],
             [parent_row("p1", "父块一"), parent_row("p2", "父块二")],
         )
-        result = await elevator.elevate(
-            [ev("c1", score=0.3), ev("c3", score=0.8)], session
-        )
+        result = await elevator.elevate([ev("c1", score=0.3), ev("c3", score=0.8)], session)
         assert result[0].chunk_id == "c3"
         assert result[1].chunk_id == "c1"
 
