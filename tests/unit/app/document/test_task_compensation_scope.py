@@ -15,17 +15,10 @@ import pytest
 from app.common.enums import DocumentTaskStageEnum
 from app.document.tasks import _base as base
 from app.document.tasks._base import compensation_stores
+from tests.fakes import FakeResult as _FakeResult
 
 DOC_UUID = "0192f0c8-7f0a-7d3b-9f39-5a1f0d5c1e77"
 INTERNAL_ID = 20260101
-
-
-class _FakeResult:
-    def __init__(self, row: Any) -> None:
-        self._row = row
-
-    def scalar_one_or_none(self) -> Any:
-        return self._row
 
 
 class _AsyncNoop:
@@ -109,7 +102,9 @@ def test_compensation_store_mapping_is_stage_exact() -> None:
     )
     assert compensation_stores(DocumentTaskStageEnum.CONTENT_PARSE.value) == frozenset()
     # 未知阶段/未识别任务一律不删任何存储
-    assert compensation_stores(DocumentTaskStageEnum.CHUNK_POST_PROCESS.value) == frozenset()
+    # B4-4：原用 CHUNK_POST_PROCESS(6) 举例"已知但无补偿存储的阶段"，该枚举值已被删除；
+    # 改为裸值 6 —— 断言意图不变（6 现在是未登记阶段，仍不得删任何存储）。
+    assert compensation_stores(6) == frozenset()
     assert compensation_stores(None) == frozenset()
 
 
@@ -166,7 +161,9 @@ def test_task_failed_survives_compensation_error(monkeypatch: pytest.MonkeyPatch
     called: list[str] = []
     monkeypatch.setattr(base, "_save_log", lambda *a, **k: called.append("save_log"))
     monkeypatch.setattr(base, "_update_task_status", lambda *a, **k: called.append("task_status"))
-    monkeypatch.setattr(base, "_update_document_failed", lambda *a, **k: called.append("doc_failed"))
+    monkeypatch.setattr(
+        base, "_update_document_failed", lambda *a, **k: called.append("doc_failed")
+    )
 
     def _boom(doc_id: str, stage: int) -> None:
         raise RuntimeError("compensation exploded")
@@ -175,7 +172,9 @@ def test_task_failed_survives_compensation_error(monkeypatch: pytest.MonkeyPatch
 
     task_self = _FakeTaskSelf()
     original = RuntimeError("index write failed")
-    base._task_failed(task_self, DOC_UUID, DocumentTaskStageEnum.STORE_COMPLETE.value, "索引失败", original)
+    base._task_failed(
+        task_self, DOC_UUID, DocumentTaskStageEnum.STORE_COMPLETE.value, "索引失败", original
+    )
 
     assert task_self.retried == [original]
     assert "task_status" in called
