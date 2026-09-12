@@ -11,23 +11,32 @@ from app.config.app import AppSettings, PreviewModeSettings
 from app.config.db import MySQLSettings, PostgresSettings
 from app.config.infra import (
     ElasticsearchSettings,
+    HealthSettings,
     MinIOSettings,
     Neo4jSettings,
-    OTelSettings,
     RedisSettings,
 )
+from app.config.jev import JEVSettings
+from app.config.langfuse import LangfuseSettings
 from app.config.llm import LLMSettings, RerankSettings, TavilySettings
+from app.config.otel import OtelSettings
 from app.config.pipeline import (
     AgentSettings,
     CelerySettings,
+    ChatCacheSettings,
     ChunkSettings,
+    FactMemorySettings,
+    FeishuSettings,
     MemorySettings,
+    MinerUSettings,
     RAGSettings,
     RateLimitSettings,
     RecommendationSettings,
+    S3ConnectorSettings,
     StructureParsingSettings,
+    WebConnectorSettings,
 )
-from app.config.security import JWTSettings
+from app.config.security import JWTSettings, SecuritySettings
 from app.observability.settings import ObservabilitySettings
 from app.safety.config import CircuitBreakerSettings, SafetySettings
 
@@ -38,43 +47,61 @@ class Settings:
     """全局配置单例，通过 get_settings() 获取"""
 
     def __init__(self) -> None:
-        self.app: AppSettings = AppSettings()  # type: ignore[call-arg]
-        self.mysql: MySQLSettings = MySQLSettings()  # type: ignore[call-arg]
-        self.postgres: PostgresSettings = PostgresSettings()  # type: ignore[call-arg]
-        self.otel: OTelSettings = OTelSettings()  # type: ignore[call-arg]
-        self.redis: RedisSettings = RedisSettings()  # type: ignore[call-arg]
-        self.es: ElasticsearchSettings = ElasticsearchSettings()  # type: ignore[call-arg]
-        self.neo4j: Neo4jSettings = Neo4jSettings()  # type: ignore[call-arg]
-        self.minio: MinIOSettings = MinIOSettings()  # type: ignore[call-arg]
-        self.llm: LLMSettings = LLMSettings()  # type: ignore[call-arg]
-        self.tavily: TavilySettings = TavilySettings()  # type: ignore[call-arg]
-        self.rerank: RerankSettings = RerankSettings()  # type: ignore[call-arg]
-        self.jwt: JWTSettings = JWTSettings()  # type: ignore[call-arg]
-        self.celery: CelerySettings = CelerySettings()  # type: ignore[call-arg]
-        self.rag: RAGSettings = RAGSettings()  # type: ignore[call-arg]
-        self.agent: AgentSettings = AgentSettings()  # type: ignore[call-arg]
-        self.memory: MemorySettings = MemorySettings()  # type: ignore[call-arg]
-        self.structure: StructureParsingSettings = StructureParsingSettings()  # type: ignore[call-arg]
-        self.preview: PreviewModeSettings = PreviewModeSettings()  # type: ignore[call-arg]
-        self.chunk: ChunkSettings = ChunkSettings()  # type: ignore[call-arg]
-        self.safety: SafetySettings = SafetySettings()  # type: ignore[call-arg]
-        self.circuit_breaker: CircuitBreakerSettings = CircuitBreakerSettings()  # type: ignore[call-arg]
-        self.recommendation: RecommendationSettings = RecommendationSettings()  # type: ignore[call-arg]
-        self.rate_limit: RateLimitSettings = RateLimitSettings()  # type: ignore[call-arg]
-        self.observability: ObservabilitySettings = ObservabilitySettings()  # type: ignore[call-arg]
+        self.app: AppSettings = AppSettings()
+        self.mysql: MySQLSettings = MySQLSettings()
+        self.postgres: PostgresSettings = PostgresSettings()
+        self.redis: RedisSettings = RedisSettings()
+        self.es: ElasticsearchSettings = ElasticsearchSettings()
+        self.neo4j: Neo4jSettings = Neo4jSettings()
+        self.minio: MinIOSettings = MinIOSettings()
+        self.llm: LLMSettings = LLMSettings()
+        self.tavily: TavilySettings = TavilySettings()
+        self.rerank: RerankSettings = RerankSettings()
+        self.jwt: JWTSettings = JWTSettings()
+        self.security: SecuritySettings = SecuritySettings()
+        self.celery: CelerySettings = CelerySettings()
+        self.rag: RAGSettings = RAGSettings()
+        self.fact_memory: FactMemorySettings = FactMemorySettings()
+        self.agent: AgentSettings = AgentSettings()
+        self.memory: MemorySettings = MemorySettings()
+        self.mineru: MinerUSettings = MinerUSettings()
+        self.s3_connector: S3ConnectorSettings = S3ConnectorSettings()
+        self.feishu: FeishuSettings = FeishuSettings()
+        self.chat_cache: ChatCacheSettings = ChatCacheSettings()
+        self.web_connector: WebConnectorSettings = WebConnectorSettings()
+        self.structure: StructureParsingSettings = StructureParsingSettings()
+        self.preview: PreviewModeSettings = PreviewModeSettings()
+        self.chunk: ChunkSettings = ChunkSettings()
+        self.safety: SafetySettings = SafetySettings()
+        self.circuit_breaker: CircuitBreakerSettings = CircuitBreakerSettings()
+        self.recommendation: RecommendationSettings = RecommendationSettings()
+        self.rate_limit: RateLimitSettings = RateLimitSettings()
+        self.observability: ObservabilitySettings = ObservabilitySettings()
+        self.langfuse: LangfuseSettings = LangfuseSettings()
+        self.otel: OtelSettings = OtelSettings()
+        self.jev: JEVSettings = JEVSettings()
+        self.health: HealthSettings = HealthSettings()
         self._check_default_credentials()
 
+    # 上架前必须替换的占位凭据。代码默认值已改为空串（见各子域 Settings），
+    # 这里保留一份显式名单用于兼容"用户自己填了占位值"的场景。
     _KNOWN_DEFAULT_CREDENTIALS = {
-        "5656",
         "elastic",
         "neo4j",
         "minioadmin",
         "pipeline-rag-admin-token-secret-change-me",
         "admin123456",
+        "change-me-jwt-secret-key",
+    }
+
+    # 这些凭据必须非空才能启动：空值不会触发"像是默认值"的判断，
+    # 但会让连接直接失败（更难排查）。启动期统一提示。
+    _REQUIRED_CREDENTIALS = {
+        "MySQL password": ("mysql", "password", "MYSQL_PASSWORD"),
+        "Postgres password": ("postgres", "password", "POSTGRES_PASSWORD"),
     }
 
     def _check_default_credentials(self) -> None:
-        logging.basicConfig(level=logging.WARNING)
         checks = {
             "MySQL password": self.mysql.password,
             "Postgres password": self.postgres.password,
@@ -85,12 +112,27 @@ class Settings:
             "JWT secret key": self.jwt.secret_key,
             "Admin password": self.jwt.admin_password,
         }
+        weak_keys = []
+        empty_keys = []
         for name, value in checks.items():
-            if value in self._KNOWN_DEFAULT_CREDENTIALS:
-                logger.warning(
-                    "⚠️ %s using default value, production deployment must override via environment variable",
-                    name,
-                )
+            if not (value or "").strip():
+                empty_keys.append(name)
+            elif value in self._KNOWN_DEFAULT_CREDENTIALS:
+                weak_keys.append(name)
+
+        for name in empty_keys:
+            logger.warning("⚠️ %s is empty, set it via environment variable", name)
+        for name in weak_keys:
+            logger.warning(
+                "⚠️ %s using default/placeholder value, production deployment must override via environment variable",
+                name,
+            )
+
+        if self.app.env == "production" and weak_keys:
+            raise ValueError(
+                f"Production deployment cannot use default credentials for: {', '.join(weak_keys)}. "
+                "Please configure strong credentials via environment variables."
+            )
 
 
 @lru_cache(maxsize=1)

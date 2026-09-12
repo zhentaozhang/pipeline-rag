@@ -1,3 +1,6 @@
+"""ORM 模型聚合导入点，供 alembic 与仓储层统一引用。"""
+
+from app.db.models.app_user import AppUser
 from app.db.models.auth import AdminUser
 from app.db.models.base import TimestampMixin
 from app.db.models.conversation import (
@@ -5,6 +8,8 @@ from app.db.models.conversation import (
     ConversationExchange,
     ConversationMemory,
     ConversationSession,
+    ConversationSummarySnapshot,
+    FeishuBinding,
 )
 from app.db.models.document import (
     Document,
@@ -18,36 +23,32 @@ from app.db.models.document import (
     PipelineRAGDocumentTask,
 )
 from app.db.models.knowledge import KnowledgeScope, KnowledgeTopic, TopicDocumentRelation
-from app.db.models.langgraph import (
-    Checkpoint,
-    CheckpointBlob,
-    CheckpointWrite,
-    GraphCheckpoint,
-    GraphThread,
-)
 from app.db.models.rag_observability import (
     ChatModelUsageTrace,
     ConversationChannelExecution,
     ConversationRAGEvaluation,
-    ConversationRetrievalResult,
+    ConversationRetrievalRecord,
     ConversationTraceStage,
     RagEvaluationDataset,
+    TraceObservability,
+    TraceObservabilityScore,
+    TraceObservabilitySpan,
 )
 from app.db.models.routing import KnowledgeRouteTrace, ShadowRouterRecord
 from app.db.models.task_log import DocumentTaskLog
+from app.db.models.tenant import Tenant
 
 __all__ = [
     "AdminUser",
+    "AppUser",
     "ChatDialogue",
     "ChatModelUsageTrace",
-    "Checkpoint",
-    "CheckpointBlob",
-    "CheckpointWrite",
     "ConversationChannelExecution",
     "ConversationExchange",
     "ConversationMemory",
+    "ConversationSummarySnapshot",
     "ConversationRAGEvaluation",
-    "ConversationRetrievalResult",
+    "ConversationRetrievalRecord",
     "ConversationSession",
     "ConversationTraceStage",
     "Document",
@@ -59,14 +60,17 @@ __all__ = [
     "DocumentStructureNode",
     "DocumentTask",
     "DocumentTaskLog",
-    "GraphCheckpoint",
-    "GraphThread",
+    "FeishuBinding",
     "KnowledgeRouteTrace",
     "KnowledgeScope",
     "KnowledgeTopic",
     "RagEvaluationDataset",
     "ShadowRouterRecord",
     "PipelineRAGDocumentTask",
+    "Tenant",
     "TimestampMixin",
     "TopicDocumentRelation",
+    "TraceObservability",
+    "TraceObservabilitySpan",
+    "TraceObservabilityScore",
 ]
