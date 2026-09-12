@@ -121,7 +121,12 @@ async def import_from_local_directory(
     scope_name = ""
     if scope_code:
         async with session_factory() as db:
-            scope = await KnowledgeRepository.get_scope_by_code(db, scope_code)
+            if tenant_id and tenant_id != "default":
+                scope = await KnowledgeRepository.get_scope_by_code(
+                    db, scope_code, tenant_id=tenant_id
+                )
+            else:
+                scope = await KnowledgeRepository.get_scope_by_code(db, scope_code)
             if not scope:
                 raise ValueError(f"Knowledge scope not found: {scope_code}")
             scope_name = scope.scope_name or ""

@@ -1,6 +1,6 @@
 [project]
 name = "pipeline-rag"
-version = "0.1.0"
+version = "0.2.0"
 description = "pipeline-rag - 企业级 AI Agent 智能体平台"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -17,7 +17,10 @@ dependencies = [
     "aiomysql>=0.2.0",
     "alembic>=1.13.0",
     # LangGraph Agent & Orchestrator
-    "langgraph>=0.2.0",
+    # 锁文件实际解析到 langgraph 1.2.x。原约束写 >=0.2.0 会让 `uv sync`
+    # 在无 lock 的环境（如某些 CI 缓存失效场景）装到 0.2/0.3 的 API，
+    # 而代码用的是 1.x 的 `StateGraph`/`InMemorySaver` 语义。
+    "langgraph>=1.2.0,<2.0.0",
     "langchain-core>=0.3.0",
     # LLM & HTTP
     "openai>=1.30.0",
@@ -31,18 +34,42 @@ dependencies = [
     "neo4j>=5.20.0",
     "elasticsearch>=8.13.0,<9.0.0",
     # MCP 协议
-    "fastmcp>=2.0.0",
+    # 下限 2.11.3：2.9.x 的 Settings 类与 pydantic>=2.13 不兼容
+    # （pydantic 报 "cannot specify both default and default_factory"），
+    # 会导致 app.mcp.server 无法导入、MCP 服务无法启动。
+    # 上限 <3：本模块使用的 FastMCP() / @mcp.tool() / mcp.run(transport=)
+    # 在 2.x 线已验证；升级到 3.x/4.x 需单独评估 API 变更。
+    "fastmcp>=2.11.3,<3",
     # 文档解析
     "markitdown>=0.1.0",
+    # sitemap.xml 解析（app/document/connectors/web_connector.py）。此前只靠
+    # markitdown 的间接依赖带进来，markitdown 哪天不再依赖它，爬虫就会静默
+    # 走回 stdlib xml.etree —— 那是能解析外部实体的（XXE）。显式声明 + 无条件导入。
+    "defusedxml>=0.7.1",
     # 认证
     "pyjwt>=2.8.0",
-    "passlib[bcrypt]>=1.7.4",
+    # bcrypt 直依赖：代码里只有 app/common/password.py 用它。
+    # 历史上写的是 passlib[bcrypt]，但全仓从未 import passlib，而 passlib 1.7.4
+    # 与 bcrypt 5.x 已不兼容（CryptContext(schemes=['bcrypt']).hash() 直接抛
+    # ValueError，另伴随 bcrypt.__about__ 缺失的 AttributeError）。
+    # 上限 <6 只是防止下一个大版本再改 72 字节语义；5.x 已实测可用，
+    # app/common/password.py 对 4.x 的静默截断与 5.x 的抛异常两种行为都做了兼容。
+    "bcrypt>=4.0.0,<6.0.0",
+    # 安全：Presidio PII 检测依赖 spaCy 英文模型（app/safety/presidio_pii.py 中
+    # 显式指定 en_core_web_sm）。spaCy 模型不走 PyPI 常规包名，必须显式声明，
+    # 否则全新 `uv sync` 出来的环境缺少模型 → PII 检测静默降级为不生效。
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
     # 可观测性
     # 自研 Trace（app/observability）为唯一生产标准；如需接入 OTLP Collector，
     # 按需安装 opentelemetry-sdk + otlp exporter 后自建初始化模块。
     # 工具
+    # python-dotenv 代码里没有直接 import，但 pydantic-settings 把它列为硬依赖
+    # （env_file / .env 解析走它），32 个 Settings 都声明了 env_file=_ENV_FILE，
+    # 因此显式保留：不写也会被间接装上，但写出来能让"为什么 .env 能生效"有据可查。
     "python-dotenv>=1.0.0",
-    "tenacity>=8.3.0",
+    # tenacity 曾在此声明但全仓 0 处 import（重试逻辑一律手写在
+    # app/infra/circuit_breaker.py 与 app/infra/model_fallback.py 里）。
+    # 已移除直接声明；langchain-core 仍会把它作为间接依赖装上。
     "structlog>=24.2.0",
     "prometheus-client>=0.21.0",
     "python-multipart>=0.0.9",
@@ -53,6 +80,14 @@ dependencies = [
     "presidio-anonymizer>=2.2.0",
     "trafilatura>=2.2.0",
     "lark-oapi>=1.0.0",
+    "celery-types>=0.26.0",
+    "langfuse>=4.15.2",
+    "opentelemetry-sdk>=1.44.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.44.0",
+    "opentelemetry-instrumentation-fastapi>=0.65b0",
+    "opentelemetry-instrumentation-sqlalchemy>=0.65b0",
+    "opentelemetry-instrumentation-redis>=0.65b0",
+    "opentelemetry-instrumentation-httpx>=0.65b0",
 ]
 
 [project.optional-dependencies]
@@ -76,6 +111,11 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.metadata]
+# en-core-web-sm 以 GitHub release 直链声明（spaCy 模型不在 PyPI 常规索引），
+# hatchling 默认拒绝 project.dependencies 中的直接引用，需显式放行。
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 
@@ -85,37 +125,71 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "TID"]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID", "RUF100", "DTZ005", "DTZ011"]
+# RUF100：把"指向未启用规则的 noqa"当错误处理。历史上有 26 处 `# noqa: BLE001`
+# 这类标注，但 BLE001 从未启用，标注既是噪音又给人"这里被刻意豁免过"的错觉
+# （实际仍然只是裸 except）。要么启用规则，要么删掉标注。
+# DTZ005/DTZ011：禁止裸 `datetime.now()` / `date.today()`。两者取的是"本机时区"，
+# 而 MySQL 列全是无时区 DateTime —— 同一台机器在 UTC+8 时，aware 的
+# `datetime.now(UTC)` 与 naive 的 `datetime.now()` 相差 8 小时，跨零点统计、
+# STALE_TASK_HOURS 超时判定、HealthCheck 缓存都会偏掉。统一走
+# `app.common.timeutil`（utc_now / utc_now_naive / today_local）。
+# 未启用 DTZ001（naive 构造）：测试里 `datetime(2026, 1, 1)` 是刻意构造的
+# 数据库值样本，不是"取当前时间"。
 ignore = ["E501", "B008"]
 
+# ── 包间允许表 ────────────────────────────────────────────────────────────
+# 下面这张表是本仓的跨层约定。箭头 = 允许 import；未列出的边视为可以自由使用，
+# 只有「反常上跳」（下层包往上层包 import）才需要在这里登记并写清为什么。
+#
+#   api          → contracts, api/schemas, manage, chat, db/repositories, common, config
+#                  （db 只能取 get_db 依赖与仓储；ORM 模型被 banned-api 拦）
+#   bootstrap    → 全部（唯一的组装层）
+#   executors    → rag, chat, orchestrator, contracts, common, observability
+#   chat         → contracts, common, db, infra, observability, config, orchestrator, memory
+#   memory       → common, config, infra, db
+#                  （语义记忆包：事实账本 + 注入层，不往 chat 回跳）
+#   manage       → db, document, observability, common, config
+#   orchestrator → contracts, common, config, rag
+#   document     → db, infra, common, config, observability
+#   rag          → contracts, common, infra, db, observability
+#   agent        → infra, common, rag, config
+#   mcp          → rag, common, config
+#   safety       → common, config
+#   infra        → common, config
+#   observability → common, config, db
+#   common       → config（例外见下）
+#   config       → contracts, observability, safety（仅 Settings 聚合）
+#   contracts    → 叶子
+#
+# 反常上跳登记（保持现状，不新增）：
+#   1. app/common/llm_client.py → app.infra.circuit_breaker：模型调用必须有熔断，
+#      而熔断注册表是全局单例，放 infra 才能让 common 反向持有的是对象而非状态。
+#   2. app/common/llm_client.py → app.chat.support（函数内）：provider 解析规则历史上
+#      长在 chat 里，抽到 common 会形成 chat↔common 的模块级环。
+#   3. app/common/pipeline.py → app.observability.tracer（函数内）：STAGE_DURATION_SECONDS
+#      是全局指标对象，函数内取是为了避开 import 期的 metrics 注册顺序问题。
+#   4. app/config/__init__.py → app.observability.settings / app.safety.config：
+#      AppSettings 需要聚合各域的 Settings 子模型，这是配置层的正当聚合。
+#
+# 约定：app/api/** 不得直接 import app.db.models，查询收到 app/db/repositories/。
+# 本轮（API 契约整顿）已经清掉最后 12 处：`app/api/chat_session_exchange.py`、
+# `app/api/chat_session_gap.py`、`app/main.py` 里的 ORM 直用改为
+# ConversationRepository / ObservabilityRepository / AuthRepository 的方法，
+# 因此下面不再对这三个文件单独豁免——新增 API 端点如果直连 ORM，ruff 会直接报错。
+# 服务层/任务层（document/manage/chat/rag/... ）的豁免是历史状态，那些层持有 ORM
+# 是合理设计，不做收窄。
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"app.db.models" = {"msg" = "ORM model 禁止在 API 层直接使用，请通过 service/schema 访问"}
+"app.db.models" = {"msg" = "ORM model 禁止在 API 层直接使用，请通过 service/repository/schema 访问"}
+# 私有全局会话工厂：只有 app/db/session.py 自己能碰。需要会话请注入 get_db()
+# 依赖，或取 get_session_factory() 拿公共工厂。
+"app.db.session._session_factory" = {"msg" = "禁止导入私有 _session_factory，请用 get_db() 依赖或 get_session_factory()"}
 
 [tool.ruff.lint.per-file-ignores]
-"app/document/tasks/**" = ["E402"]
-"app/infra/id_generator.py" = ["E402", "SIM105"]
-"app/infra/route_indexer.py" = ["E402"]
-"app/infra/pg.py" = ["SIM105"]
-"app/observability/trace_recorder.py" = ["E402"]
-"app/orchestrator/knowledge_router.py" = ["E402"]
-"app/orchestrator/navigation_analyzer.py" = ["SIM102", "F401"]
-"app/orchestrator/orchestrator.py" = ["SIM102"]
-"app/orchestrator/route_service.py" = ["E741"]
-"app/orchestrator/query_rewriter.py" = ["E741"]
-"app/orchestrator/recommendation.py" = ["F821"]
-"app/agent/graph.py" = ["F821"]
-"app/chat/service.py" = ["F821", "B904"]
-"app/chat/view_models.py" = ["F821"]
-"app/document/chunker/__init__.py" = ["F401"]
-"app/document/structure/models.py" = ["E402"]
-"app/document/structure/validator.py" = ["E402"]
-"app/main.py" = ["TID251"]
-"scripts/reindex_all_docs.py" = ["TID251"]
-"app/api/admin_auth.py" = ["B904"]
-"app/api/chat_session.py" = ["TID251"]
-"app/api/chat_session_exchange.py" = ["TID251"]
-"app/api/chat_session_gap.py" = ["TID251"]
-"app/api/manage.py" = ["E402"]
+# 这里只保留一类豁免：非 API 层可以直接持有 ORM 模型。
+# E402 / E741 / F401 / F821 / B904 / SIM102 / SIM105 一律不再按文件豁免——
+# 那些豁免曾经掩盖过"import 写在函数之间""未定义名"这类真实缺陷，
+# 现已全部修掉根因（导入上移、变量改名、删除未用导入），不再需要。
 "app/document/**" = ["TID251"]
 "app/manage/**" = ["TID251"]
 "app/db/**" = ["TID251"]
@@ -131,11 +205,17 @@ ignore = ["E501", "B008"]
 "app/safety/**" = ["TID251"]
 "alembic/**" = ["TID251"]
 "tests/**" = ["TID251"]
+# 运维/评估脚本以裸 ORM 查询为准（没有服务层可用），保持原有豁免。
+"scripts/**" = ["TID251"]
 "alembic/env.py" = ["E402"]
-"app/common/pagination.py" = ["UP006", "UP035"]
 
 [tool.mypy]
 python_version = "3.11"
+# pydantic 插件：让 mypy 正确理解 BaseModel 的字段名 / 别名 / 默认值。
+# 不启用时，凡以 camelCase 别名序列化、以 snake_case 构造的模型
+# （GraphSection / GraphItem / GraphQueryResult 等）都会被误报
+# "Unexpected keyword argument"（约 30 处噪音，掩盖真实错误）。
+plugins = ["pydantic.mypy"]
 strict = false
 ignore_missing_imports = true
 check_untyped_defs = true
@@ -144,46 +224,22 @@ no_implicit_optional = true
 strict_equality = true
 disable_error_code = ["prop-decorator"]
 
+# jev_service 是独立微服务，为兼容两种启动方式（容器内 `uvicorn server:app`
+# 与仓库根 `python -m uvicorn jev_service.server:app`）刻意写了
+# `try: from jev_service.x import ... / except ImportError: from x import ...`
+# 双路径导入。mypy 会因此报 19 处 no-redef。这是设计，不是缺陷：
+# 改成单路径会让容器内启动失败。这里只关掉该错误码，其余检查照常。
 [[tool.mypy.overrides]]
-# 仅对仍存在类型错误的文件保留 ignore_errors（2026-08-15 收紧：
-# 此前以模块 glob 大面积掩盖，现改为精确文件列表，其余文件均纳入严格检查）。
-module = [
-    "alembic.*",
-    "tests.*",
-    "app.agent.graph",
-    "app.chat.service",
-    "app.chat.store",
-    "app.chat.tasks",
-    "app.db.repositories.document_repository",
-    "app.db.repositories.observability_repository",
-    "app.document.structure.extractors",
-    "app.executors.agent",
-    "app.executors.graph",
-    "app.executors.rag",
-    "app.executors.rag_stream",
-    "app.executors.registry",
-    "app.infra.es_services",
-    "app.infra.minio",
-    "app.infra.pg",
-    "app.infra.rate_limiter",
-    "app.manage.service.document_profile_service",
-    "app.manage.service.scope_service",
-    "app.manage.service.storage_service",
-    "app.mcp.skills.document_navigation",
-    "app.mcp.skills.knowledge_retrieval",
-    "app.mcp.skills.web_research",
-    "app.observability.metrics.base",
-    "app.rag.channels.keyword",
-    "app.rag.channels.vector",
-    "app.rag.graph.composite_graph_service",
-    "app.rag.graph.graph_engine",
-    "app.rag.graph.mysql_graph_service",
-]
-ignore_errors = true
+module = ["jev_service.*"]
+disable_error_code = ["no-redef"]
 
 [tool.pytest.ini_options]
 addopts = "-p no:cacheprovider"
 asyncio_mode = "auto"
+# 会话级事件循环：app/infra/pg.py 等模块持有 asyncpg/redis 全局连接池，
+# 若每个测试用独立循环，池会绑定到已关闭的旧循环（Event loop is closed）。
+asyncio_default_test_loop_scope = "session"
+asyncio_default_fixture_loop_scope = "session"
 testpaths = ["tests"]
 markers = [
     "integration: marks test as requiring Docker services",
@@ -191,16 +247,17 @@ markers = [
 
 [tool.coverage.run]
 source = ["app"]
+# 只排除非产品代码；业务包（document/manage/mcp）必须计入覆盖率。
+# 历史这三条通配符把 5087 stmts（总语句数 22%）整体排除，导致 74% 这个数字
+# 是"排掉最容易出问题的入湖链路"算出来的。
 omit = [
-    "app/document/*",
-    "app/manage/*",
-    "app/mcp/*",
     "tests/*",
     "alembic/*",
-    "seed_eval.py",
 ]
 
 [tool.coverage.report]
+# 覆盖率下限：低于此值 CI 直接失败，防止覆盖率只跌不拦。
+fail_under = 70
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",
