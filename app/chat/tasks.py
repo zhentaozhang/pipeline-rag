@@ -11,43 +11,51 @@ logger = structlog.get_logger(__name__)
 
 @celery_app.task(
     bind=True,
-    name="chat.compress_memory",
+    name="chat.compact_memory",
     max_retries=3,
     default_retry_delay=10,
 )
-def task_compress_conversation_memory(
+def task_compact_conversation_memory(
     self, conversation_id: str, latest_exchange_id: int | None = None
 ) -> dict:
-    """异步提炼历史会话记录"""
-    from app.chat.memory_compressor import ConversationMemoryCompressor
+    """把滑出窗口的轮次并入摘要快照（写入见 app/chat/compaction.py）。"""
+    from app.chat.compaction import ConversationCompactor
+    from app.config import get_settings
+
+    if not get_settings().memory.enabled:
+        return {"conversation_id": conversation_id, "status": "skipped_disabled"}
 
     logger.info(
-        "task compress memory started", conversation_id=conversation_id, task_id=self.request.id
+        "task compact memory started", conversation_id=conversation_id, task_id=self.request.id
     )
 
-    async def _do_compress():
+    async def _do_compact() -> int | None:
         from app.db.session import get_session_factory
 
         sf = get_session_factory()
         if sf is None:
             raise RuntimeError("Session factory not initialized")
         async with sf() as session:
-            compressor = ConversationMemoryCompressor()
-            await compressor.compress_history(
+            return await ConversationCompactor().compact(
                 conversation_id, session, known_exchange_id=latest_exchange_id
             )
 
     try:
-        run_async(_do_compress())
-        return {"conversation_id": conversation_id, "status": "success"}
-    except Exception as e:
+        covered_exchange_id = run_async(_do_compact())
+        return {
+            "conversation_id": conversation_id,
+            "status": "success",
+            "covered_exchange_id": covered_exchange_id,
+        }
+    except Exception as as_exc:
         logger.error(
-            "memory compression task failed",
-            error=str(e),
+            "memory compaction task failed",
+            error=str(as_exc),
             conversation_id=conversation_id,
             exc_info=True,
         )
-        raise
+        # CAS 冲突与 DB 抖动可重试：退避重跑，旧快照自洽不会丢上下文。
+        raise self.retry(exc=as_exc) from as_exc
 
 
 @celery_app.task(
@@ -64,7 +72,7 @@ def task_extract_user_facts(
     exchange_id: int,
     user_key: str | None = None,
 ) -> dict:
-    """异步抽取用户事实/偏好（P3 · Mem0 式）：LLM 结构化抽取 → 向量化 → 去重落库。
+    """异步抽取用户事实/偏好：LLM 结构化抽取 → 向量化 → 追加账本（被取代的旧行作废）。
 
     离线执行（不阻塞 SSE 收尾）；任何失败降级为放弃（记忆是锦上添花）。
     """
@@ -78,7 +86,7 @@ def task_extract_user_facts(
     logger.info("task extract user facts started", conversation_id=conversation_id)
 
     async def _do() -> dict:
-        from app.chat.fact_memory import FactMemoryStore, parse_extraction_response
+        from app.memory.facts import FactMemoryStore, parse_extraction_response
 
         client = get_chat_client()
         prompt = (
@@ -88,7 +96,7 @@ def task_extract_user_facts(
             "不要抽取一次性的查询内容或系统知识。\n"
             "2. 每条事实用一句话陈述，第三人称（如『用户是后端工程师』）。\n"
             "3. 没有可记忆信息时返回空数组。\n"
-            "4. 只输出 JSON 数组，格式：[{\"content\": \"...\", \"category\": \"preference|fact|identity|goal\"}]\n\n"
+            '4. 只输出 JSON 数组，格式：[{"content": "...", "category": "preference|fact|identity|goal"}]\n\n'
             f"用户问题：{question[:500]}\n系统回答：{answer[:800]}"
         )
         resp = await client.chat.completions.create(
@@ -116,18 +124,27 @@ def task_extract_user_facts(
         if not facts:
             return {"conversation_id": conversation_id, "status": "no_facts"}
 
-        store = FactMemoryStore()
-        inserted = await store.insert_many(conversation_id, facts, exchange_id, user_key=user_key)
+        write = await FactMemoryStore().insert_many(
+            conversation_id, facts, exchange_id, user_key=user_key
+        )
         logger.info(
-            "user facts extracted",
+            "user facts appended",
             conversation_id=conversation_id,
             extracted=len(facts),
-            inserted=inserted,
+            inserted=write.inserted,
+            superseded=write.superseded,
+            duplicates=write.duplicates,
         )
-        return {"conversation_id": conversation_id, "status": "ok", "inserted": inserted}
+        return {
+            "conversation_id": conversation_id,
+            "status": "ok",
+            "inserted": write.inserted,
+            "superseded": write.superseded,
+            "duplicates": write.duplicates,
+        }
 
     try:
-        return run_async(_do())  # type: ignore[no-any-return]
+        return run_async(_do())
     except Exception as e:
         logger.error(
             "user facts extraction failed",
@@ -135,7 +152,8 @@ def task_extract_user_facts(
             conversation_id=conversation_id,
             exc_info=True,
         )
-        raise
+        # P0-6：抽取失败（LLM/DB 抖动）退避重试，避免用户事实永久丢失。
+        raise self.retry(exc=e) from e
 
 
 @celery_app.task(
@@ -151,13 +169,13 @@ def task_prune_user_facts(self) -> dict:
         return {"status": "skipped_disabled"}
 
     async def _do() -> dict:
-        from app.chat.fact_memory import FactMemoryStore
+        from app.memory.facts import FactMemoryStore
 
         removed = await FactMemoryStore().prune_expired(settings.fact_memory.retention_days)
         return {"status": "ok", "removed": removed}
 
     try:
-        return run_async(_do())  # type: ignore[no-any-return]
+        return run_async(_do())
     except Exception as e:
         logger.error("user facts prune failed", error=str(e), exc_info=True)
         raise
@@ -208,9 +226,9 @@ def task_generate_session_title(self, conversation_id: str, question: str, answe
                 max_tokens=64,
                 temperature=0.3,
             )
-            title = (
-                title_resp.choices[0].message.content.strip().strip('"').strip("'")
-            )[:256]
+            # content 可能为 None（如思考模式吞掉 max_tokens），先兜底再清洗
+            title_content = title_resp.choices[0].message.content or ""
+            title = title_content.strip().strip('"').strip("'")[:256]
 
             # 离线任务：为本次标题生成开独立 Langfuse trace
             from app.observability.langfuse_client import record_standalone_generation
@@ -231,7 +249,9 @@ def task_generate_session_title(self, conversation_id: str, question: str, answe
 
     try:
         result = run_async(_do())
-        logger.info("task generate session title completed", conversation_id=conversation_id, title=result)
+        logger.info(
+            "task generate session title completed", conversation_id=conversation_id, title=result
+        )
         return {"conversation_id": conversation_id, "title": result}
     except Exception as e:
         logger.warning("session title generation failed", error=str(e), exc_info=True)
@@ -245,10 +265,12 @@ def task_generate_session_title(self, conversation_id: str, question: str, answe
     default_retry_delay=5,
 )
 def task_evaluate_dataset_item(self, dataset_id: int) -> dict:
-    """
-    异步评估 Golden Dataset 数据项（回归测试环节）。
-    这是一个 Mock 实现，模拟重放问题并对生成答案与 Ground Truth 进行相似度/正确性评分。
-    真实场景下将调用 LLM 重新生成 answer 和 contexts，并调用 ragas 计算包含 Answer Correctness 在内的指标。
+    """对一个数据集条目跑完整对话并打分，写入评测结果。
+
+    Args:
+        dataset_id: 数据集 ID
+        item: 条目 payload（question / ground_truth / doc_ids）
+
     """
     from datetime import UTC, datetime
 
@@ -259,6 +281,30 @@ def task_evaluate_dataset_item(self, dataset_id: int) -> dict:
     logger.info(
         "task evaluate dataset item started", dataset_id=dataset_id, task_id=self.request.id
     )
+
+    async def _generate_answer(question: str, contexts: list[str]) -> str:
+        """数据集未提供 generated_answer 时，基于 contexts 现场生成一个答案。"""
+        from app.common.llm_client import get_chat_client
+        from app.config import get_settings
+
+        context_text = "\n\n---\n\n".join(c for c in contexts if c)
+        client = get_chat_client()
+        resp = await client.chat.completions.create(
+            model=get_settings().llm.model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "请根据提供的上下文回答用户的问题。"
+                        "如果上下文中没有包含足够的信息，请声明无法完全解答。"
+                        "请保持回答清晰且直接。"
+                    ),
+                },
+                {"role": "user", "content": f"问题：{question}\n\n上下文：\n{context_text}"},
+            ],
+            temperature=0.2,
+        )
+        return resp.choices[0].message.content or ""
 
     async def _do_eval():
         from app.db.session import get_session_factory
@@ -277,73 +323,66 @@ def task_evaluate_dataset_item(self, dataset_id: int) -> dict:
             import json
             from decimal import Decimal
 
-            from app.rag.evaluation import RAGEvaluationService
-
-            contexts = json.loads(dataset.contexts) if dataset.contexts else []
-            eval_svc = RAGEvaluationService()
+            contexts: list[str] = json.loads(dataset.contexts) if dataset.contexts else []
 
             # 2. 如果之前没有生成的答案，利用 LLM 根据上下文生成一个临时答案
             generated_answer = dataset.generated_answer
             if not generated_answer:
-                context_text = eval_svc._join_contexts(contexts)
-                generated_answer = await eval_svc._llm_complete(
-                    system="请根据提供的上下文回答用户的问题。如果上下文中没有包含足够的信息，请声明无法完全解答。请保持回答清晰且直接。",
-                    user=f"问题：{dataset.question}\n\n上下文：\n{context_text}",
-                )
+                generated_answer = await _generate_answer(dataset.question, contexts)
                 dataset.generated_answer = generated_answer
 
-            # 3. 调用真实的 RAGEvaluationService
-            logger.info("开始执行真实的 Ragas 评估", dataset_id=dataset_id)
-            scores = await eval_svc.evaluate_dataset(
+            # 3. 真实评分（与离线脚本同源，避免再次依赖已废弃的 stub 服务）
+            from app.observability.metrics.pipeline import EvaluationPipeline
+
+            logger.info("rag metric evaluation started", dataset_id=dataset_id)
+            metric_results = await EvaluationPipeline.with_ground_truth().run(
                 question=dataset.question,
                 answer=generated_answer,
-                ground_truth=dataset.ground_truth,
                 contexts=contexts,
+                ground_truth=dataset.ground_truth,
             )
+            score_map = {r.metric_name: r.value for r in metric_results}
+            scores = {f"{name}_score": value for name, value in score_map.items()}
 
             # 4. 写入真实分数
-            dataset.faithfulness_score = (
-                Decimal(str(scores.get("faithfulness_score")))
-                if scores.get("faithfulness_score") is not None
-                else None
-            )
-            dataset.answer_relevancy_score = (
-                Decimal(str(scores.get("answer_relevancy_score")))
-                if scores.get("answer_relevancy_score") is not None
-                else None
-            )
-            dataset.context_precision_score = (
-                Decimal(str(scores.get("context_precision_score")))
-                if scores.get("context_precision_score") is not None
-                else None
-            )
-            dataset.context_recall_score = (
-                Decimal(str(scores.get("context_recall_score")))
-                if scores.get("context_recall_score") is not None
-                else None
-            )
-            dataset.answer_correctness_score = (
-                Decimal(str(scores.get("answer_correctness_score")))
-                if scores.get("answer_correctness_score") is not None
-                else None
-            )
+            def _dec(metric: str) -> Decimal | None:
+                value = score_map.get(metric)
+                return Decimal(str(value)) if value is not None else None
 
+            dataset.faithfulness_score = _dec("faithfulness")
+            dataset.answer_relevancy_score = _dec("answer_relevancy")
+            dataset.context_precision_score = _dec("context_precision")
+            dataset.context_recall_score = _dec("context_recall")
+            dataset.answer_correctness_score = _dec("answer_correctness")
+
+            eval_details = {
+                "scores": score_map,
+                "diagnostics": {
+                    r.metric_name: {
+                        "value": r.value,
+                        "reason": r.reason,
+                        "metadata": r.metadata,
+                    }
+                    for r in metric_results
+                },
+            }
             dataset.status = 2  # 已评估
-            dataset.eval_message = "Eval completed successfully via LLM Judge."
+            dataset.eval_message = json.dumps(eval_details, ensure_ascii=False, default=str)
             dataset.evaluated_at = datetime.now(UTC)
             await session.commit()
 
             return {"dataset_id": dataset_id, "scores": scores, "status": "completed"}
 
     try:
-        result = run_async(_do_eval())
+        result: dict = run_async(_do_eval())
         logger.info("task evaluate dataset item completed", result=result)
         return result
     except Exception as e:
         logger.error(
             "evaluate dataset item failed", dataset_id=dataset_id, error=str(e), exc_info=True
         )
-        raise
+        # P0-6：评测项失败重试，避免数据集永远停在未评测状态。
+        raise self.retry(exc=e) from e
 
 
 @celery_app.task(
@@ -400,9 +439,37 @@ def task_run_golden_experiment(
         }
 
     try:
-        out = run_async(_do())
+        out: dict = run_async(_do())
         logger.info("task run golden experiment completed", result=out)
         return out
     except Exception as e:
         logger.error("golden experiment failed", error=str(e), exc_info=True)
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    name="chat.reap_stuck_turns",
+)
+def task_reap_stuck_turns(self) -> dict:
+    """P0-4：把超时仍停在 RUNNING 的轮次收敛为 FAILED（beat 定时）。"""
+    from app.chat.reaper import reap_stuck_turns
+    from app.config import get_settings
+
+    timeout_minutes = int(get_settings().memory.stuck_turn_timeout_minutes)
+
+    async def _do() -> int:
+        from app.db.session import get_session_factory
+
+        sf = get_session_factory()
+        if sf is None:
+            raise RuntimeError("Session factory not initialized")
+        async with sf() as session:
+            return await reap_stuck_turns(session, older_than_minutes=timeout_minutes)
+
+    try:
+        reaped = run_async(_do())
+        return {"status": "ok", "reaped": reaped}
+    except Exception as e:
+        logger.error("stuck turn reaper failed", error=str(e), exc_info=True)
         raise

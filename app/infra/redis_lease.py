@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator
 import redis.asyncio as aioredis
 import structlog
 
+from app.common.tenant import get_current_identity, tenant_isolation_enabled
 from app.config import get_settings
 from app.infra.circuit_breaker import CircuitBreakerConfig, CircuitBreakerRegistry
 
@@ -35,6 +36,36 @@ _redis_breaker = CircuitBreakerRegistry.get_or_register(
 )
 
 LOCK_KEY_PREFIX = "pipeline_rag:lock:conversation:"
+
+
+def lease_key(conversation_id: str, tenant_id: str | None = None) -> str:
+    """租约键。
+
+    多租户开启时按租户命名空间隔离；关闭时保持历史键格式，兼容滚动升级。
+    """
+    if not tenant_isolation_enabled():
+        return f"{LOCK_KEY_PREFIX}{conversation_id}"
+    tenant = (tenant_id or get_current_identity().tenant_id or "default").strip() or "default"
+    return f"pipeline_rag:lock:{tenant}:conversation:{conversation_id}"
+
+
+def _active_key_pattern(tenant_id: str | None = None) -> str:
+    if not tenant_isolation_enabled():
+        return f"{LOCK_KEY_PREFIX}*"
+    tenant = (tenant_id or get_current_identity().tenant_id or "default").strip() or "default"
+    return f"pipeline_rag:lock:{tenant}:conversation:*"
+
+
+def _active_key_prefix(tenant_id: str | None = None) -> str:
+    if not tenant_isolation_enabled():
+        return LOCK_KEY_PREFIX
+    tenant = (tenant_id or get_current_identity().tenant_id or "default").strip() or "default"
+    return f"pipeline_rag:lock:{tenant}:conversation:"
+
+
+# SCAN 上限：避免在大 keyspace 上做无界遍历（锁键自带 TTL，过期自动消失）
+_SCAN_COUNT = 500
+_SCAN_MAX_KEYS = 20_000
 
 # Lua 脚本保证安全释放和续期
 ACQUIRE_SCRIPT = """
@@ -71,7 +102,7 @@ async def init_redis() -> None:
         decode_responses=True,
         max_connections=settings.redis.max_connections,
     )
-    await _redis.ping()  # type: ignore[misc]
+    await _redis.ping()
 
 
 async def close_redis() -> None:
@@ -81,10 +112,59 @@ async def close_redis() -> None:
         _redis = None
 
 
+def is_redis_ready() -> bool:
+    """Redis 是否已初始化。调用方据此决定降级路径（如限流 fail-open）。"""
+    return _redis is not None
+
+
 def get_redis() -> aioredis.Redis:
     if _redis is None:
         raise RuntimeError("Redis not initialized. Call init_redis() first.")
     return _redis
+
+
+async def conversation_lease_exists(conversation_id: str, tenant_id: str | None = None) -> bool:
+    """会话租约键是否存在——跨 worker 判断「该会话是否正在被执行」。
+
+    租约由 ``BusinessChatService`` 在整段生成期间持有（含 SSE 推流），
+    因此它是比进程内注册表更权威的集群级运行信号。
+    失败时返回 False（降级为「未知即未运行」，由调用方决定是否再用本地状态兜底）。
+    """
+    try:
+        r = get_redis()
+        async with _redis_breaker:
+            return bool(await r.exists(lease_key(conversation_id, tenant_id)))
+    except Exception:
+        logger.warning(
+            "conversation lease exists check failed", conversation_id=conversation_id, exc_info=True
+        )
+        return False
+
+
+async def active_conversation_ids(tenant_id: str | None = None) -> set[str]:
+    """集群内所有活跃会话 ID（基于锁键 SCAN）。
+
+    锁键带 TTL，进程崩溃后自动过期，因此无需额外清理逻辑。
+    """
+    ids: set[str] = set()
+    try:
+        r = get_redis()
+        scanned = 0
+        async with _redis_breaker:
+            prefix = _active_key_prefix(tenant_id)
+            async for key in r.scan_iter(match=_active_key_pattern(tenant_id), count=_SCAN_COUNT):
+                scanned += 1
+                ids.add(str(key)[len(prefix) :])
+                if scanned >= _SCAN_MAX_KEYS:
+                    logger.warning(
+                        "active_conversation_ids scan truncated",
+                        scanned=scanned,
+                        limit=_SCAN_MAX_KEYS,
+                    )
+                    break
+    except Exception:
+        logger.warning("active_conversation_ids scan failed", exc_info=True)
+    return ids
 
 
 class RedisLeaseManager:
@@ -97,8 +177,10 @@ class RedisLeaseManager:
             ...业务逻辑...
     """
 
-    def __init__(self, conversation_id: str, ttl: int | None = None) -> None:
-        self.key = f"{LOCK_KEY_PREFIX}{conversation_id}"
+    def __init__(
+        self, conversation_id: str, ttl: int | None = None, tenant_id: str | None = None
+    ) -> None:
+        self.key = lease_key(conversation_id, tenant_id)
         self.ttl = ttl if ttl is not None else settings.redis.lease_ttl_seconds
         self.owner_id = str(uuid.uuid4())
         self._renew_task: asyncio.Task | None = None
@@ -106,6 +188,8 @@ class RedisLeaseManager:
         self._first_failure_time: float = 0.0
         # 体检 C7：续期放弃（锁已过期/他人抢占）后立即判失，收敛双实例并发窗口
         self._lease_give_up: bool = False
+        # P0-2：release 可能被 finalize 与 stream 兜底各调一次，必须幂等
+        self._released: bool = False
 
     @property
     def lock_name(self) -> str:
@@ -180,7 +264,10 @@ class RedisLeaseManager:
             return True
 
     async def release(self) -> None:
-        """释放锁，同时取消续期任务"""
+        """释放锁，同时取消续期任务（幂等：重复调用只生效一次）"""
+        if self._released:
+            return
+        self._released = True
         if self._renew_task:
             self._renew_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

@@ -1,3 +1,5 @@
+"""文档、分块与任务读写的仓储。"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -6,6 +8,7 @@ from sqlalchemy import asc, delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.enums import BusinessStatus
+from app.common.timeutil import utc_now_naive
 from app.db.models.document import (
     Document,
     DocumentChunk,
@@ -19,11 +22,23 @@ from app.db.models.document import (
 )
 from app.db.models.task_log import DocumentTaskLog
 
+# 「任务行已陈旧」阈值（小时）：与文档停滞口径（cleanup 的 2h）保持一致。
+# worker 被 OOM/SIGKILL 掉后任务行永远停在 NEW/RUNNING，而「进行中」统计是删除闸门，
+# 所以这条口径同时被 cleanup（回收行）与 get_active_task_count（判定闸门）共用。
+STALE_TASK_HOURS = 2
+
 
 class DocumentRepository:
     @staticmethod
-    async def get_by_doc_id(db: AsyncSession, doc_id: str) -> Document | None:
-        return await db.scalar(select(Document).where(Document.doc_id == doc_id))
+    async def get_by_doc_id(
+        db: AsyncSession, doc_id: str, tenant_id: str | None = None
+    ) -> Document | None:
+        # db.scalar 返回 Any，显式标注局部变量以收敛返回类型
+        stmt = select(Document).where(Document.doc_id == doc_id)
+        if tenant_id:
+            stmt = stmt.where(Document.tenant_id == tenant_id)
+        doc: Document | None = await db.scalar(stmt)
+        return doc
 
     @staticmethod
     async def get_by_internal_id(db: AsyncSession, internal_id: int) -> Document | None:
@@ -36,8 +51,11 @@ class DocumentRepository:
         size: int,
         scope_code: str | None = None,
         keyword: str | None = None,
+        tenant_id: str | None = None,
     ) -> tuple[list[Document], int]:
         query = select(Document).where(Document.status == BusinessStatus.YES.value)
+        if tenant_id:
+            query = query.where(Document.tenant_id == tenant_id)
         if scope_code:
             query = query.where(Document.knowledge_scope_code == scope_code)
         if keyword:
@@ -52,13 +70,29 @@ class DocumentRepository:
             .limit(size)
         )
         result = await db.execute(stmt)
-        return result.scalars().all(), total or 0
+        return list(result.scalars().all()), total or 0
 
     @staticmethod
-    async def get_by_doc_ids(db: AsyncSession, doc_ids: list[str]) -> dict[str, Document]:
+    async def list_indexed(db: AsyncSession, tenant_id: str | None = None) -> list[Document]:
+        """列出已完成索引（index_status == 3）的文档，按名称排序。
+
+        供 `/api/chat/document/options` 这类"可选文档"下拉使用。原实现在端点里直接
+        `select(Document)`，现在收敛到仓储，API 层不再持有 ORM 模型引用。
+        """
+        stmt = select(Document).where(Document.index_status == 3)
+        if tenant_id:
+            stmt = stmt.where(Document.tenant_id == tenant_id)
+        return list((await db.execute(stmt.order_by(Document.document_name))).scalars().all())
+
+    @staticmethod
+    async def get_by_doc_ids(
+        db: AsyncSession, doc_ids: list[str], tenant_id: str | None = None
+    ) -> dict[str, Document]:
         if not doc_ids:
             return {}
         stmt = select(Document).where(Document.doc_id.in_(doc_ids))
+        if tenant_id:
+            stmt = stmt.where(Document.tenant_id == tenant_id)
         result: dict[str, Document] = {}
         for doc in (await db.execute(stmt)).scalars().all():
             result[doc.doc_id] = doc
@@ -83,7 +117,7 @@ class DocumentRepository:
         total = await db.scalar(select(func.count()).select_from(query.subquery()))
         stmt = query.order_by(asc(DocumentChunk.chunk_no)).offset((page - 1) * size).limit(size)
         result = await db.execute(stmt)
-        return result.scalars().all(), total or 0
+        return list(result.scalars().all()), total or 0
 
     @staticmethod
     async def get_sibling_chunks(
@@ -145,8 +179,16 @@ class DocumentRepository:
 
     @staticmethod
     async def get_active_task_count(db: AsyncSession, doc_id: str) -> int:
+        """统计「仍然活着」的进行中任务数（删除闸门）。
+
+        B0-4：只算 updated_at 未超阈值的行 —— worker 崩溃留下的 NEW/RUNNING 僵尸行
+        不应永久阻止删除文档（Task 行由 cleanup 定时收敛到失败终态回收）。
+        """
+        from datetime import timedelta
+
         from app.common.enums import DocumentTaskStatusEnum
 
+        live_since = utc_now_naive() - timedelta(hours=STALE_TASK_HOURS)
         active = await db.scalar(
             select(func.count()).select_from(
                 select(DocumentTask)
@@ -155,6 +197,7 @@ class DocumentRepository:
                     DocumentTask.status.in_(
                         [DocumentTaskStatusEnum.NEW.value, DocumentTaskStatusEnum.RUNNING.value]
                     ),
+                    DocumentTask.updated_at >= live_since,
                 )
                 .subquery()
             )
@@ -186,8 +229,9 @@ class DocumentRepository:
         )
         result: dict[int, PipelineRAGDocumentTask] = {}
         for task in (await db.execute(stmt)).scalars().all():
-            if task.document_id not in result:
-                result[task.document_id] = task
+            task_doc_id = task.document_id
+            if task_doc_id is not None and task_doc_id not in result:
+                result[task_doc_id] = task
         return result
 
     @staticmethod
