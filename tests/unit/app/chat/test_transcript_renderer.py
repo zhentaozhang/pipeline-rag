@@ -1,4 +1,3 @@
-
 from app.chat.support import (
     StreamEventMetadata,
     is_dashscope_provider,
@@ -66,7 +65,7 @@ class TestRenderRecentTranscript:
 
 
 class TestRenderAnswerRecentTranscript:
-    def test_question_only(self, monkeypatch):
+    def test_question_and_conclusion(self, monkeypatch):
         monkeypatch.setattr(
             "app.chat.transcript_renderer.settings",
             type("S", (), {"rag": type("R", (), {"answer_history_max_chars": 0})()})(),
@@ -74,6 +73,15 @@ class TestRenderAnswerRecentTranscript:
         turns = [HistoryTurn("问题一", "回答一")]
         out = TranscriptRenderer.render_answer_recent_transcript(turns)
         assert "【最近相关对话】" in out
+        assert "用户：问题一" in out
+        assert "助手（结论摘要）：回答一" in out
+
+    def test_skips_missing_answer(self, monkeypatch):
+        monkeypatch.setattr(
+            "app.chat.transcript_renderer.settings",
+            type("S", (), {"rag": type("R", (), {"answer_history_max_chars": 0})()})(),
+        )
+        out = TranscriptRenderer.render_answer_recent_transcript([HistoryTurn("问题一", "")])
         assert "用户：问题一" in out
         assert "助手" not in out
 
