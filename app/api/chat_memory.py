@@ -4,26 +4,19 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas.response import ApiResponse
+from app.api.deps import get_identity
+from app.api.schemas.chat_memory import MemoryUpdateRequest
+from app.api.schemas.chat_session import SessionIdRequest
+from app.api.schemas.response import ApiEnvelope, ApiResponse
+from app.chat.access import assert_session_access
+from app.common.tenant import Identity
 from app.db.session import get_db
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
-
-
-class SessionIdRequest(BaseModel):
-    conversation_id: str = Field(..., alias="conversationId")
-    model_config = {"populate_by_name": True}
-
-
-class MemoryUpdateRequest(BaseModel):
-    conversation_id: str = Field(..., alias="conversationId")
-    summary: str = Field("", max_length=8000)
-    model_config = {"populate_by_name": True}
 
 
 def _snapshot_data(conversation_id: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -46,13 +39,16 @@ def _snapshot_data(conversation_id: str, snapshot: dict[str, Any] | None) -> dic
 @router.post(
     "/session/memory/snapshot",
     summary="查看会话记忆",
+    response_model=ApiEnvelope[Any],
 )
 async def get_memory_snapshot(
     request: SessionIdRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
     from app.chat.memory_service import PersistentConversationMemoryService
 
+    await assert_session_access(db, request.conversation_id, identity)
     memory_service = PersistentConversationMemoryService(db)
     snapshot = await memory_service.get_snapshot(request.conversation_id)
     return ApiResponse.ok(data=_snapshot_data(request.conversation_id, snapshot))
@@ -61,13 +57,16 @@ async def get_memory_snapshot(
 @router.post(
     "/session/memory/update",
     summary="手工编辑长期摘要",
+    response_model=ApiEnvelope[Any],
 )
 async def update_memory(
     request: MemoryUpdateRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
     from app.chat.memory_service import PersistentConversationMemoryService
 
+    await assert_session_access(db, request.conversation_id, identity)
     text = request.summary.strip()
     if not text:
         return ApiResponse.fail("摘要内容不能为空")
@@ -82,13 +81,16 @@ async def update_memory(
 @router.post(
     "/session/memory/delete",
     summary="清除会话记忆（摘要 + 事实）",
+    response_model=ApiEnvelope[Any],
 )
 async def delete_memory(
     request: SessionIdRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
     from app.chat.memory_service import PersistentConversationMemoryService
 
+    await assert_session_access(db, request.conversation_id, identity)
     memory_service = PersistentConversationMemoryService(db)
     counts = await memory_service.delete_all(request.conversation_id)
     return ApiResponse.ok(

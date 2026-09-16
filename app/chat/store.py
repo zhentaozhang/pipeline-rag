@@ -10,9 +10,16 @@ from typing import Any
 from sqlalchemy import asc, delete, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.chat.memory_policy import normalize_memory_strategy
 from app.chat.task_info import ChatRuntimeRegistry
+from app.common.exceptions import PipelineRAGFrameException
+from app.common.tenant import Identity, tenant_isolation_enabled
+from app.common.timeutil import utc_now_naive
+from app.config import get_settings
 from app.db.models.conversation import ConversationExchange, ConversationMemory, ConversationSession
 from app.infra.id_generator import next_id_int
+
+settings = get_settings()
 
 
 class ConversationArchiveStore:
@@ -24,7 +31,13 @@ class ConversationArchiveStore:
     # ── Session ──────────────────────────────────────────────────────────
 
     async def find_or_create_session(
-        self, conversation_id: str, title: str
+        self,
+        conversation_id: str,
+        title: str,
+        memory_strategy: str | None = None,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+        identity: Identity | None = None,
     ) -> tuple[ConversationSession, bool]:
         stmt = select(ConversationSession).where(
             ConversationSession.conversation_id == conversation_id
@@ -32,16 +45,44 @@ class ConversationArchiveStore:
         result = await self.db.execute(stmt)
         session = result.scalar_one_or_none()
         created = False
+        isolation = tenant_isolation_enabled() and identity is not None
+
+        effective_user = (identity.user_id if isolation and identity else user_id) or None
+        effective_tenant = (
+            identity.tenant_id
+            if isolation and identity
+            else (tenant_id.strip() if tenant_id and tenant_id.strip() else "default")
+        )
+
         if not session:
+            strategy = normalize_memory_strategy(memory_strategy)
             session = ConversationSession(
                 id=next_id_int(),
                 conversation_id=conversation_id,
+                user_id=effective_user.strip()
+                if effective_user and effective_user.strip()
+                else None,
+                tenant_id=effective_tenant or "default",
                 title=title[:50],
-                created_at=datetime.now(),
+                memory_strategy=strategy,
+                created_at=utc_now_naive(),
             )
             self.db.add(session)
             await self.db.flush()
             created = True
+        elif isolation and identity is not None:
+            # 严格归属：禁止跨租户/跨用户复用已有 conversation_id，也禁止"无主会话认领"
+            if (session.tenant_id or "default") != identity.tenant_id:
+                raise PipelineRAGFrameException(404, "会话不存在或无权访问")
+            owner = (session.user_id or "").strip()
+            if not owner:
+                if not identity.is_platform_admin:
+                    raise PipelineRAGFrameException(404, "会话不存在或无权访问")
+            elif owner != identity.user_id:
+                raise PipelineRAGFrameException(404, "会话不存在或无权访问")
+        elif user_id and user_id.strip() and not session.user_id:
+            session.user_id = user_id.strip()
+            await self.db.flush()
         return session, created
 
     async def get_session_title(self, conversation_id: str) -> str:
@@ -75,6 +116,9 @@ class ConversationArchiveStore:
         keyword: str | None = None,
         chat_mode: str | None = None,
         turn_status: int | None = None,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+        identity: Identity | None = None,
     ) -> tuple[list[ConversationSession], int]:
         from sqlalchemy import and_, exists, or_
 
@@ -88,6 +132,26 @@ class ConversationArchiveStore:
         # 软删除过滤：只返回未删除的会话
         base = base.where(~ConversationSession.is_deleted)
         count_base = count_base.where(~ConversationSession.is_deleted)
+
+        # 多用户与租户隔离：开启后以服务端身份为准，忽略请求体自报字段
+        if tenant_isolation_enabled() and identity is not None:
+            uid = identity.user_id
+            base = base.where(ConversationSession.user_id == uid)
+            count_base = count_base.where(ConversationSession.user_id == uid)
+            base = base.where(ConversationSession.tenant_id == identity.tenant_id)
+            count_base = count_base.where(ConversationSession.tenant_id == identity.tenant_id)
+        elif user_id and user_id.strip():
+            uid = user_id.strip()
+            base = base.where(ConversationSession.user_id == uid)
+            count_base = count_base.where(ConversationSession.user_id == uid)
+        if (
+            not (tenant_isolation_enabled() and identity is not None)
+            and tenant_id
+            and tenant_id.strip()
+        ):
+            tid = tenant_id.strip()
+            base = base.where(ConversationSession.tenant_id == tid)
+            count_base = count_base.where(ConversationSession.tenant_id == tid)
 
         # apply session page filters:
         # keyword → conversationId OR selectedDocumentName OR EXISTS exchange content
@@ -173,12 +237,17 @@ class ConversationArchiveStore:
         question: str,
         execution_mode: str = "unknown",
     ) -> None:
+        # 进行中状态必须落库（体检 P0-4）：否则库里「正在跑」与「进程已崩」完全同形，
+        # app/chat/history.py 的 turn_status != RUNNING 过滤也就永远筛不掉半截轮次。
+        from app.common.enums import ChatTurnStatus
+
         exchange = ConversationExchange(
             id=exchange_id,
             conversation_id=conversation_id,
             question=question,
             answer="",
             execution_mode=execution_mode or None,
+            turn_status=ChatTurnStatus.RUNNING,
         )
         self.db.add(exchange)
         await self.db.commit()
@@ -215,7 +284,9 @@ class ConversationArchiveStore:
         if not existing:
             return
 
-        values: dict[str, Any] = {
+        # SQLAlchemy Core values 映射允许 ColumnElement 作为键；mypy 此处以普通 dict[str, Any]
+        # 推断会误报 InstrumentedAttribute。values() 需接受 ORM 列对象作为键，故用 Any 键。
+        values: dict[Any, Any] = {
             ConversationExchange.answer: answer,
             ConversationExchange.turn_status: turn_status,
             ConversationExchange.updated_at: func.now(),
