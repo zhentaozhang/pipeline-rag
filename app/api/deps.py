@@ -23,10 +23,3 @@ async def get_identity(request: Request) -> Identity:
     if not settings.security.multi_tenant_enabled:
         return SYSTEM_IDENTITY
     raise AuthException("未认证或登录已过期，请重新登录")
-
-
-async def get_authenticated_identity(request: Request) -> Identity:
-    identity = await get_identity(request)
-    if not identity.authenticated:
-        raise AuthException("未认证或登录已过期，请重新登录")
-    return identity
