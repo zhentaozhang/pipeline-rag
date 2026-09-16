@@ -4,9 +4,15 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_identity
+from app.api.schemas.chat_exchange import RAGEvaluationRequest, RetrievalObserveRequest
+from app.api.schemas.chat_session import SessionIdRequest
+from app.api.schemas.response import ApiEnvelope, ApiResponse
+from app.chat.access import assert_session_access
+from app.common.tenant import Identity, tenant_isolation_enabled
+from app.db.repositories import ConversationRepository, DocumentRepository, ObservabilityRepository
 from app.db.session import get_db
 
 logger = structlog.get_logger(__name__)
@@ -14,39 +20,19 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
-class SessionIdRequest(BaseModel):
-    conversation_id: str = Field(..., alias="conversationId")
-    model_config = {"populate_by_name": True}
-
-
-class RetrievalObserveRequest(BaseModel):
-    conversation_id: str = Field(..., alias="conversationId")
-    exchange_id: str = Field(..., alias="exchangeId")
-    model_config = {"populate_by_name": True}
-
-
-class RAGEvaluationRequest(BaseModel):
-    conversation_id: str = Field(..., alias="conversationId")
-    exchange_id: str = Field(..., alias="exchangeId")
-    model_config = {"populate_by_name": True}
-
-
 @router.post(
     "/document/options",
     summary="可选文档列表",
+    response_model=ApiEnvelope[Any],
 )
 async def get_document_options(
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
-    from sqlalchemy import select
 
-    from app.api.schemas.response import ApiResponse
-    from app.db.models.document import Document
-
-    result = await db.execute(
-        select(Document).where(Document.index_status == 3).order_by(Document.document_name)
+    docs = await DocumentRepository.list_indexed(
+        db, tenant_id=identity.tenant_id if tenant_isolation_enabled() else None
     )
-    docs = result.scalars().all()
     data = [
         {
             "docId": str(d.doc_id),
@@ -63,22 +49,24 @@ async def get_document_options(
 @router.post(
     "/session/summary/rebuild",
     summary="重新生成会话摘要",
+    response_model=ApiEnvelope[Any],
 )
 async def rebuild_summary(
     request: SessionIdRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
-    from app.api.schemas.response import ApiResponse
     from app.chat.memory_service import PersistentConversationMemoryService
 
+    await assert_session_access(db, request.conversation_id, identity)
     memory_service = PersistentConversationMemoryService(db)
     await memory_service.rebuild_summary(request.conversation_id)
-    summary_view = None
+    summary_text = await memory_service.get_summary(request.conversation_id)
 
     return ApiResponse.ok(
         data={
             "conversationId": request.conversation_id,
-            "summary": summary_view.summary_text if summary_view else "",
+            "summary": summary_text,
         }
     )
 
@@ -86,26 +74,18 @@ async def rebuild_summary(
 @router.post(
     "/exchange/retrieval/results",
     summary="检索结果详情",
+    response_model=ApiEnvelope[Any],
 )
 async def get_retrieval_results(
     request: RetrievalObserveRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
-    from sqlalchemy import select
 
-    from app.api.schemas.response import ApiResponse
-    from app.db.models.rag_observability import ConversationRetrievalResult
-
-    stmt = (
-        select(ConversationRetrievalResult)
-        .where(
-            ConversationRetrievalResult.conversation_id == request.conversation_id,
-            ConversationRetrievalResult.exchange_id == int(request.exchange_id),
-        )
-        .order_by(ConversationRetrievalResult.id)
+    await assert_session_access(db, request.conversation_id, identity)
+    items = await ObservabilityRepository.get_retrieval_results(
+        db, request.conversation_id, int(request.exchange_id)
     )
-    result = await db.execute(stmt)
-    items = result.scalars().all()
 
     data = []
     for r in items:
@@ -136,22 +116,18 @@ async def get_retrieval_results(
 @router.post(
     "/exchange/channel/executions",
     summary="检索通道执行详情",
+    response_model=ApiEnvelope[Any],
 )
 async def get_channel_executions(
     request: RetrievalObserveRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
-    from sqlalchemy import select
 
-    from app.api.schemas.response import ApiResponse
-    from app.db.models.rag_observability import ConversationChannelExecution
-
-    stmt = select(ConversationChannelExecution).where(
-        ConversationChannelExecution.conversation_id == request.conversation_id,
-        ConversationChannelExecution.exchange_id == int(request.exchange_id),
+    await assert_session_access(db, request.conversation_id, identity)
+    items = await ObservabilityRepository.get_channel_executions(
+        db, request.conversation_id, int(request.exchange_id)
     )
-    result = await db.execute(stmt)
-    items = result.scalars().all()
 
     data = [
         {
@@ -168,22 +144,18 @@ async def get_channel_executions(
 @router.post(
     "/exchange/evaluation",
     summary="RAG 质量评估结果",
+    response_model=ApiEnvelope[Any],
 )
 async def get_rag_evaluation(
     request: RAGEvaluationRequest,
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
-    from sqlalchemy import select
 
-    from app.api.schemas.response import ApiResponse
-    from app.db.models.rag_observability import ConversationRAGEvaluation
-
-    stmt = select(ConversationRAGEvaluation).where(
-        ConversationRAGEvaluation.conversation_id == request.conversation_id,
-        ConversationRAGEvaluation.exchange_id == int(request.exchange_id),
+    await assert_session_access(db, request.conversation_id, identity)
+    record = await ObservabilityRepository.get_rag_evaluation(
+        db, request.conversation_id, int(request.exchange_id)
     )
-    result = await db.execute(stmt)
-    record = result.scalar_one_or_none()
 
     if record is None:
         return ApiResponse.ok(
@@ -215,29 +187,31 @@ async def get_rag_evaluation(
 @router.post(
     "/evaluation/summary",
     summary="RAG 评估全局汇总",
+    response_model=ApiEnvelope[Any],
 )
 async def get_rag_evaluation_summary(
     db: AsyncSession = Depends(get_db),
+    identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
-    from sqlalchemy import func, select
 
-    from app.api.schemas.response import ApiResponse
-    from app.db.models.rag_observability import ConversationRAGEvaluation
-
-    stmt = select(
-        func.count(ConversationRAGEvaluation.id),
-        func.avg(ConversationRAGEvaluation.faithfulness_score),
-        func.avg(ConversationRAGEvaluation.answer_relevancy_score),
-        func.avg(ConversationRAGEvaluation.context_precision_score),
-    ).where(ConversationRAGEvaluation.eval_status == "completed")
-
-    result = await db.execute(stmt)
-    row = result.one()
+    owned_ids = (
+        ConversationRepository.get_owned_conversation_ids(db, identity.tenant_id, identity.user_id)
+        if tenant_isolation_enabled()
+        else None
+    )
+    (
+        total,
+        avg_faithfulness,
+        avg_relevancy,
+        avg_precision,
+    ) = await ObservabilityRepository.get_rag_evaluation_summary(
+        db, owned_conversation_ids=owned_ids
+    )
 
     data = {
-        "totalCount": row[0] or 0,
-        "avgFaithfulness": float(row[1]) if row[1] else None,
-        "avgAnswerRelevancy": float(row[2]) if row[2] else None,
-        "avgContextPrecision": float(row[3]) if row[3] else None,
+        "totalCount": total,
+        "avgFaithfulness": float(avg_faithfulness) if avg_faithfulness else None,
+        "avgAnswerRelevancy": float(avg_relevancy) if avg_relevancy else None,
+        "avgContextPrecision": float(avg_precision) if avg_precision else None,
     }
     return ApiResponse.ok(data=data)

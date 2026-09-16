@@ -11,32 +11,26 @@ import structlog
 from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas.chat_schema import ConversationSessionVO, SessionDetailVO, SessionPageResponse
-from app.api.schemas.chat_session import SessionListRequest
+from app.chat.access import get_owned_session, require_owned_session
 from app.chat.store import ConversationArchiveStore
 from app.chat.task_info import ChatRuntimeRegistry
 from app.common.enums import ChatTurnStatus
+from app.common.pagination import normalize_page, total_pages
+from app.common.tenant import Identity, tenant_isolation_enabled
+from app.common.utils import camel_case_keys
+from app.contracts.conversation import (
+    ConversationSessionVO,
+    SessionDetailVO,
+    SessionListRequest,
+    SessionPageResponse,
+)
 
 logger = structlog.get_logger(__name__)
 
 
-def _camel_case_keys(d: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not d:
-        return d
-    keys = list(d.keys())
-    for k in keys:
-        parts = k.split("_")
-        camel = parts[0] + "".join(p.capitalize() for p in parts[1:]) if "_" in k else k
-        if camel != k:
-            d[camel] = d.pop(k)
-    for v in d.values():
-        if isinstance(v, dict):
-            _camel_case_keys(v)
-        elif isinstance(v, list):
-            for item in v:
-                if isinstance(item, dict):
-                    _camel_case_keys(item)
-    return d
+# 递归 snake_case -> camelCase 的实现在 app/common/utils.py，这里保留旧名以
+# 兼容既有调用与测试（历史上两个文件各有一份逐字节相同的副本）。
+_camel_case_keys = camel_case_keys
 
 
 def _parse_turn_status(raw: str | None) -> int | None:
@@ -45,6 +39,7 @@ def _parse_turn_status(raw: str | None) -> int | None:
     try:
         return int(raw)
     except ValueError:
+        # 不是数字序号，继续按枚举名解析（"ALL" 已在上面提前返回）
         pass
     try:
         return ChatTurnStatus[raw.upper()].value
@@ -52,9 +47,54 @@ def _parse_turn_status(raw: str | None) -> int | None:
         return None
 
 
-async def stop_session(cid: str) -> dict[str, Any]:
+def _cancel_key(cid: str, identity: Identity | None) -> str:
+    if tenant_isolation_enabled() and identity is not None:
+        return f"pipeline_rag:cancel:{identity.tenant_id}:{cid}"
+    return f"pipeline_rag:cancel:{cid}"
+
+
+async def _broadcast_cancel(cid: str, identity: Identity | None) -> bool:
+    """向 Redis 广播取消指令（跨实例 / 多 worker 生效）。
+
+    返回 True 表示确实发到了 Redis。历史实现里这段在 ``stop_session`` 内写了两遍
+    （本地无任务时一遍、本地有任务时一遍），两处只有日志文案不同。
+    """
+    from app.infra.redis_lease import get_redis
+
+    r = get_redis()
+    if not r:
+        return False
+    await r.set(_cancel_key(cid, identity), "1", ex=60)
+    await r.publish(
+        "pipeline_rag:session:cancel",
+        json.dumps(
+            {
+                "cid": cid,
+                "tenantId": identity.tenant_id if identity else "default",
+            }
+        ),
+    )
+    return True
+
+
+async def stop_session(
+    db: AsyncSession, cid: str, identity: Identity | None = None
+) -> dict[str, Any]:
+    if tenant_isolation_enabled() and identity is not None:
+        await require_owned_session(db, cid, identity)
+
     task = ChatRuntimeRegistry.get(cid)
     if not task:
+        # 本地无任务时，通过 Redis 广播取消指令，支持跨实例/多 worker 停止会话
+        broadcast_sent = False
+        try:
+            broadcast_sent = await _broadcast_cancel(cid, identity)
+        except Exception:
+            logger.warning(
+                "failed to broadcast session cancel to redis", conversation_id=cid, exc_info=True
+            )
+        if broadcast_sent:
+            return {"conversationId": cid, "stopped": True, "message": "已向集群广播停止指令"}
         return {"conversationId": cid, "stopped": False, "message": "没有找到正在执行的会话"}
 
     if not task.finalize():
@@ -65,16 +105,34 @@ async def stop_session(cid: str) -> dict[str, Any]:
         return {"conversationId": cid, "stopped": False, "message": "会话已由新的执行接管"}
 
     task.cancel()
+    try:
+        await _broadcast_cancel(cid, identity)
+    except Exception as e:
+        logger.warning("cancel signal publish failed", error=str(e))
     return {"conversationId": cid, "stopped": True, "message": "已停止会话生成"}
 
 
-async def get_session_detail(db: AsyncSession, cid: str) -> dict[str, Any] | None:
+async def get_session_detail(
+    db: AsyncSession,
+    cid: str,
+    user_id: str | None = None,
+    identity: Identity | None = None,
+) -> dict[str, Any] | None:
     from app.db.models.conversation import ConversationExchange, ConversationMemory
-    from app.db.models.langgraph import GraphCheckpoint
 
-    archive_store = ConversationArchiveStore(db)
-    session = await archive_store.get_session(cid)
+    if tenant_isolation_enabled() and identity is not None:
+        session = await get_owned_session(db, cid, identity)
+    else:
+        archive_store = ConversationArchiveStore(db)
+        session = await archive_store.get_session(cid)
     if not session:
+        return None
+    if (
+        not (tenant_isolation_enabled() and identity is not None)
+        and user_id
+        and session.user_id
+        and session.user_id != user_id.strip()
+    ):
         return None
 
     stmt_mem = select(ConversationMemory).where(ConversationMemory.conversation_id == cid)
@@ -83,13 +141,6 @@ async def get_session_detail(db: AsyncSession, cid: str) -> dict[str, Any] | Non
     exchange_count = (
         await db.execute(select(func.count()).where(ConversationExchange.conversation_id == cid))
     ).scalar() or 0
-
-    try:
-        checkpoint_count = (
-            await db.execute(select(func.count()).where(GraphCheckpoint.thread_id == cid))
-        ).scalar() or 0
-    except Exception:
-        checkpoint_count = 0
 
     latest_ex = (
         await db.execute(
@@ -100,8 +151,12 @@ async def get_session_detail(db: AsyncSession, cid: str) -> dict[str, Any] | Non
         )
     ).scalar_one_or_none()
 
-    is_running = ChatRuntimeRegistry.is_running(cid)
-    task = ChatRuntimeRegistry.get(cid) if is_running else None
+    # 跨 worker 判定：请求可能落在非执行该会话的 worker 上，需查集群租约
+    is_running = await ChatRuntimeRegistry.is_running_cluster(
+        cid, identity.tenant_id if identity else None
+    )
+    # 实时答案缓冲只能读本进程任务；跨 worker 时退化为已落库的最新回答
+    task = ChatRuntimeRegistry.get(cid)
 
     latest_user_msg = latest_ex.question if latest_ex and latest_ex.question else ""
     latest_assistant_msg = latest_ex.answer if latest_ex and latest_ex.answer else ""
@@ -161,7 +216,6 @@ async def get_session_detail(db: AsyncSession, cid: str) -> dict[str, Any] | Non
         created_at=session.created_at.isoformat() if session.created_at else None,
         updated_at=session.updated_at.isoformat() if session.updated_at else None,
         chat_mode=session.chat_mode or "auto",
-        checkpoint_count=checkpoint_count,
         exchange_count=exchange_count,
         running=is_running,
         message_count=exchange_count * 2,
@@ -180,9 +234,37 @@ async def get_session_detail(db: AsyncSession, cid: str) -> dict[str, Any] | Non
     return vo.model_dump(by_alias=True)
 
 
-async def reset_session(db: AsyncSession, cid: str) -> dict[str, Any]:
-    from app.chat.checkpoint_manager import ChatCheckpointManager
+async def reset_session(
+    db: AsyncSession,
+    cid: str,
+    user_id: str | None = None,
+    identity: Identity | None = None,
+) -> dict[str, Any]:
     from app.db.models.conversation import ConversationSession
+
+    session: ConversationSession | None
+    if tenant_isolation_enabled() and identity is not None:
+        session = await require_owned_session(db, cid, identity)
+    else:
+        archive_store = ConversationArchiveStore(db)
+        session = await archive_store.get_session(cid)
+    if not session:
+        return {
+            "conversationId": cid,
+            "stoppedRunningTask": False,
+            "message": "会话不存在",
+        }
+    if (
+        not (tenant_isolation_enabled() and identity is not None)
+        and user_id
+        and session.user_id
+        and session.user_id != user_id.strip()
+    ):
+        return {
+            "conversationId": cid,
+            "stoppedRunningTask": False,
+            "message": "无权操作该会话",
+        }
 
     stopped_running_task = False
     task = ChatRuntimeRegistry.get(cid)
@@ -196,10 +278,15 @@ async def reset_session(db: AsyncSession, cid: str) -> dict[str, Any]:
         .values(is_deleted=True, updated_at=func.now())
     )
 
-    checkpoint_mgr = ChatCheckpointManager(db)
-    removed_checkpoint_count = await checkpoint_mgr.clear_thread(cid)
-
     await db.commit()
+
+    # P3 事实记忆清理：删除会话后同步清除该会话的用户事实（隐私）
+    try:
+        from app.memory.facts import FactMemoryStore
+
+        await FactMemoryStore().delete_by_conversation(cid)
+    except Exception:
+        logger.warning("user fact memory cleanup failed", conversation_id=cid, exc_info=True)
 
     if task:
         ChatRuntimeRegistry.unregister(cid, task)
@@ -207,7 +294,6 @@ async def reset_session(db: AsyncSession, cid: str) -> dict[str, Any]:
     return {
         "conversationId": cid,
         "stoppedRunningTask": stopped_running_task,
-        "removedCheckpointCount": removed_checkpoint_count,
         "message": "会话已删除",
     }
 
@@ -223,34 +309,82 @@ async def _update_session_field(db: AsyncSession, cid: str, **values: Any) -> No
     await db.commit()
 
 
-async def rename_session(db: AsyncSession, cid: str, title: str) -> dict[str, Any]:
+async def rename_session(
+    db: AsyncSession,
+    cid: str,
+    title: str,
+    user_id: str | None = None,
+    identity: Identity | None = None,
+) -> dict[str, Any]:
+    if tenant_isolation_enabled() and identity is not None:
+        await require_owned_session(db, cid, identity)
+    elif user_id:
+        archive_store = ConversationArchiveStore(db)
+        session = await archive_store.get_session(cid)
+        if session and session.user_id and session.user_id != user_id.strip():
+            return {"conversationId": cid, "title": title, "message": "无权操作该会话"}
     await _update_session_field(db, cid, title=title)
     return {"conversationId": cid, "title": title}
 
 
-async def recover_session(db: AsyncSession, cid: str) -> dict[str, Any]:
+async def recover_session(
+    db: AsyncSession,
+    cid: str,
+    user_id: str | None = None,
+    identity: Identity | None = None,
+) -> dict[str, Any]:
+    if tenant_isolation_enabled() and identity is not None:
+        await require_owned_session(db, cid, identity)
+    elif user_id:
+        archive_store = ConversationArchiveStore(db)
+        session = await archive_store.get_session(cid)
+        if session and session.user_id and session.user_id != user_id.strip():
+            return {"conversationId": cid, "message": "无权操作该会话"}
     await _update_session_field(db, cid, is_deleted=False)
     return {"conversationId": cid, "message": "会话已恢复"}
 
 
-async def pin_session(db: AsyncSession, cid: str, pinned: bool) -> dict[str, Any]:
+async def pin_session(
+    db: AsyncSession,
+    cid: str,
+    pinned: bool,
+    user_id: str | None = None,
+    identity: Identity | None = None,
+) -> dict[str, Any]:
+    if tenant_isolation_enabled() and identity is not None:
+        await require_owned_session(db, cid, identity)
+    elif user_id:
+        archive_store = ConversationArchiveStore(db)
+        session = await archive_store.get_session(cid)
+        if session and session.user_id and session.user_id != user_id.strip():
+            return {"conversationId": cid, "pinned": pinned, "message": "无权操作该会话"}
     await _update_session_field(db, cid, is_pinned=pinned, pinned_at=func.now() if pinned else None)
     return {"conversationId": cid, "pinned": pinned}
 
 
-async def list_sessions(db: AsyncSession, req: SessionListRequest) -> dict[str, Any]:
+async def list_sessions(
+    db: AsyncSession, req: SessionListRequest, identity: Identity | None = None
+) -> dict[str, Any]:
     from app.db.models.conversation import ConversationExchange, ConversationMemory
 
+    page_params = normalize_page(req.page_no, req.page_size)
     archive_store = ConversationArchiveStore(db)
     sessions, total = await archive_store.list_sessions(
-        page=req.page_no,
-        size=req.page_size,
+        page=page_params.page_no,
+        size=page_params.page_size,
         keyword=req.keyword,
         chat_mode=req.chat_mode,
         turn_status=_parse_turn_status(req.turn_status),
+        user_id=req.user_id,
+        tenant_id=req.tenant_id,
+        identity=identity,
     )
 
     cids = [s.conversation_id for s in sessions]
+    # 一次取回集群内运行中的会话集合，避免在循环里逐条查 Redis
+    running_ids = await ChatRuntimeRegistry.running_ids_cluster(
+        identity.tenant_id if identity else None
+    )
     exchange_counts: dict[str, int] = {}
     memory_map: dict[str, str] = {}
     latest_questions: dict[str, str] = {}
@@ -323,7 +457,7 @@ async def list_sessions(db: AsyncSession, req: SessionListRequest) -> dict[str, 
             chat_mode=s.chat_mode or "auto",
             exchange_count=exchange_counts.get(cid, 0),
             memory_summary=memory_map.get(cid, ""),
-            running=ChatRuntimeRegistry.is_running(cid),
+            running=cid in running_ids,
             message_count=exchange_counts.get(cid, 0) * 2,
             latest_user_message=latest_questions.get(cid, ""),
             latest_assistant_message=latest_answers.get(cid, ""),
@@ -335,12 +469,11 @@ async def list_sessions(db: AsyncSession, req: SessionListRequest) -> dict[str, 
         )
         vo_list.append(vo)
 
-    total_pages = 0 if total <= 0 else (total + req.page_size - 1) // req.page_size
     resp = SessionPageResponse(
         sessions=vo_list,
         total=total or 0,
-        page_no=req.page_no,
-        page_size=req.page_size,
-        total_pages=total_pages,
+        page_no=page_params.page_no,
+        page_size=page_params.page_size,
+        total_pages=total_pages(total, page_params.page_size),
     )
     return resp.model_dump(by_alias=True)
