@@ -1,3 +1,5 @@
+"""知识路由的仓储：候选召回、向量通道与记录落库。"""
+
 from __future__ import annotations
 
 import decimal
@@ -9,9 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.enums import BusinessStatus, DocumentIndexStatusEnum
-from app.common.text_utils import first_non_blank
+from app.common.text import first_non_blank
+from app.config import get_settings
 from app.db.models.document import Document, DocumentProfile
 from app.db.models.knowledge import KnowledgeScope, KnowledgeTopic, TopicDocumentRelation
+from app.infra import embedding_cache
 from app.infra.embedding import get_embedding_provider
 from app.infra.route_indexer import DOCUMENT_ROUTE_INDEX, SCOPE_ROUTE_INDEX, TOPIC_ROUTE_INDEX
 from app.orchestrator.models import (
@@ -31,7 +35,6 @@ from app.orchestrator.route_scorer import (
 )
 
 logger = structlog.get_logger(__name__)
-ROUTE_EMBEDDING_BATCH_SIZE = 10
 
 
 class RouteRepository:
@@ -49,17 +52,30 @@ class RouteRepository:
         query_terms = tokenize_fn(routing_text) if tokenize_fn else []
         query_embedding: list[float] | None = None
         if routing_text:
-            try:
-                embeddings = await self.embedding_provider.embed_batch([routing_text])
-                query_embedding = embeddings[0] if embeddings else None
-            except Exception:
-                logger.warning("Route embedding failed for text", exc_info=True)
+            query_embedding = await self._embed_with_cache(routing_text)
         return RouteQueryContext(
             question=question or "",
             rewrite_question=rewrite_question or "",
             routing_text=routing_text,
             query_terms=query_terms,
             query_embedding=query_embedding,
+        )
+
+    async def _embed_with_cache(self, routing_text: str) -> list[float] | None:
+        """路由 query 向量化（Redis 内容哈希缓存，省 ~300-800ms/轮）。
+
+        缓存与序列化细节见 app.infra.embedding_cache；这里只表达"路由用哪份 provider"。
+        """
+        return await embedding_cache.embed_one_cached(self.embedding_provider, routing_text)
+
+    async def _embed_many_with_cache(self, texts: list[str]) -> list[list[float] | None]:
+        """候选 route_text 批量向量化（内容哈希 cache-aside，稳态免重复嵌入）。
+
+        缓存口径与 query 侧共用同一键空间，详见 app.infra.embedding_cache。
+        """
+        enabled = bool(getattr(get_settings().rag, "route_candidate_embed_cache_enabled", True))
+        return await embedding_cache.embed_many_cached(
+            self.embedding_provider, texts, enabled=enabled
         )
 
     def _build_routing_text(self, question: str, rewrite_question: str) -> str:
@@ -115,13 +131,11 @@ class RouteRepository:
         if not ctx.query_embedding or not route_texts:
             return [0.0] * len(route_texts)
         try:
-            scores: list[float] = [0.0] * len(route_texts)
-            for i in range(0, len(route_texts), ROUTE_EMBEDDING_BATCH_SIZE):
-                batch = route_texts[i : i + ROUTE_EMBEDDING_BATCH_SIZE]
-                embeddings = await self.embedding_provider.embed_batch(batch)
-                for j, emb in enumerate(embeddings):
-                    scores[i + j] = scorer.cosine_similarity(ctx.query_embedding, emb)
-            return scores
+            embeddings = await self._embed_many_with_cache(route_texts)
+            return [
+                scorer.cosine_similarity(ctx.query_embedding, emb) if emb else 0.0
+                for emb in embeddings
+            ]
         except Exception:
             logger.warning(
                 "Batch embedding computation failed",
@@ -138,7 +152,10 @@ class RouteRepository:
         tenant_id: str = "default",
     ) -> list[ScopeRouteCandidate]:
         result = await session.execute(
-            select(KnowledgeScope).where(KnowledgeScope.status == BusinessStatus.YES.value)
+            select(KnowledgeScope).where(
+                KnowledgeScope.status == BusinessStatus.YES.value,
+                KnowledgeScope.tenant_id == tenant_id,
+            )
         )
         nodes = result.scalars().all()
 
@@ -225,7 +242,10 @@ class RouteRepository:
     ) -> list[TopicRouteCandidate]:
         preferred_scopes = {s.scope_code for s in scope_candidates}
         result = await session.execute(
-            select(KnowledgeTopic).where(KnowledgeTopic.status == BusinessStatus.YES.value)
+            select(KnowledgeTopic).where(
+                KnowledgeTopic.status == BusinessStatus.YES.value,
+                KnowledgeTopic.tenant_id == tenant_id,
+            )
         )
         nodes = result.scalars().all()
 
