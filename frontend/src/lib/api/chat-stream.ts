@@ -45,7 +45,7 @@ export const chatStreamApi = {
             headers: {
               'Content-Type': 'application/json',
               Accept: 'text/event-stream',
-              ...buildAuthHeaders()
+              ...buildAuthHeaders({}, '/api/chat/stream')
             },
             body: JSON.stringify(payload),
             signal: controller.signal
@@ -69,7 +69,7 @@ export const chatStreamApi = {
             return;
           }
           // 客户端错误（4xx，如 400 参数校验失败、401 未认证、403 禁止访问、404、422、429 等）非网络/服务端抖动，不应重试，立即向上抛出
-          if (error instanceof APIError && error.status >= 400 && error.status < 500) {
+          if (error instanceof APIError && error.status !== undefined && error.status >= 400 && error.status < 500) {
             throw error;
           }
           if (attempt >= MAX_RETRIES) {
