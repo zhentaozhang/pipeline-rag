@@ -1,6 +1,9 @@
+"""知识域与主题的管理编排（含租户隔离）。"""
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import select, update
@@ -15,14 +18,26 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
-async def list_scopes(db: AsyncSession) -> list[KnowledgeScope]:
+def _apply_tenant(stmt: Any, model: Any, tenant_id: str | None) -> Any:
+    """按租户收敛查询；tenant_id 为空时保持历史行为。"""
+    return stmt.where(model.tenant_id == tenant_id) if tenant_id else stmt
+
+
+def _affected_rows(result: Any) -> int:
+    """取 DML 受影响行数。
+
+    ``AsyncSession.execute`` 的静态返回类型是 ``Result[Any]``，但 UPDATE/DELETE
+    实际返回带 ``rowcount`` 的 ``CursorResult``；用 getattr 取值并兜底 0。
+    """
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
+async def list_scopes(db: AsyncSession, tenant_id: str | None = None) -> list[KnowledgeScope]:
     from app.db.models.knowledge import KnowledgeScope
 
-    result = await db.execute(
-        select(KnowledgeScope)
-        .where(KnowledgeScope.status == BusinessStatus.YES.value)
-        .order_by(KnowledgeScope.created_at.asc())
-    )
+    stmt = select(KnowledgeScope).where(KnowledgeScope.status == BusinessStatus.YES.value)
+    stmt = _apply_tenant(stmt, KnowledgeScope, tenant_id)
+    result = await db.execute(stmt.order_by(KnowledgeScope.created_at.asc()))
     return list(result.scalars().all())
 
 
@@ -35,6 +50,7 @@ async def save_scope(
     aliases: str = "",
     examples: str = "",
     sort_order: int = 0,
+    tenant_id: str | None = None,
 ) -> dict:
     from app.db.models.knowledge import KnowledgeScope
 
@@ -42,6 +58,7 @@ async def save_scope(
         KnowledgeScope.scope_code == scope_code,
         KnowledgeScope.status == BusinessStatus.YES.value,
     )
+    stmt = _apply_tenant(stmt, KnowledgeScope, tenant_id)
     scope = (await db.execute(stmt)).scalar_one_or_none()
 
     if scope:
@@ -54,6 +71,7 @@ async def save_scope(
     else:
         scope = KnowledgeScope(
             id=next_id(),
+            tenant_id=tenant_id or "default",
             scope_code=scope_code,
             scope_name=scope_name,
             description=description,
@@ -72,19 +90,17 @@ async def save_scope(
     }
 
 
-async def delete_scope(db: AsyncSession, scope_code: str) -> bool:
+async def delete_scope(db: AsyncSession, scope_code: str, tenant_id: str | None = None) -> bool:
     from app.db.models.knowledge import KnowledgeScope
 
-    result = await db.execute(
-        update(KnowledgeScope)
-        .where(
-            KnowledgeScope.scope_code == scope_code,
-            KnowledgeScope.status == BusinessStatus.YES.value,
-        )
-        .values(status=BusinessStatus.NO.value)
+    stmt = update(KnowledgeScope).where(
+        KnowledgeScope.scope_code == scope_code,
+        KnowledgeScope.status == BusinessStatus.YES.value,
     )
+    stmt = _apply_tenant(stmt, KnowledgeScope, tenant_id)
+    result = await db.execute(stmt.values(status=BusinessStatus.NO.value))
     await db.commit()
-    return result.rowcount > 0
+    return _affected_rows(result) > 0
 
 
 async def save_topic(
@@ -98,17 +114,16 @@ async def save_topic(
     answer_shape: str = "",
     execution_preference: str = "",
     sort_order: int = 0,
+    tenant_id: str | None = None,
 ) -> dict:
     from app.db.models.knowledge import KnowledgeScope, KnowledgeTopic
 
-    scope = (
-        await db.execute(
-            select(KnowledgeScope).where(
-                KnowledgeScope.scope_code == scope_code,
-                KnowledgeScope.status == BusinessStatus.YES.value,
-            )
-        )
-    ).scalar_one_or_none()
+    scope_stmt = select(KnowledgeScope).where(
+        KnowledgeScope.scope_code == scope_code,
+        KnowledgeScope.status == BusinessStatus.YES.value,
+    )
+    scope_stmt = _apply_tenant(scope_stmt, KnowledgeScope, tenant_id)
+    scope = (await db.execute(scope_stmt)).scalar_one_or_none()
     if not scope:
         raise ValueError(f"Knowledge scope not found: {scope_code}")
 
@@ -116,6 +131,7 @@ async def save_topic(
         KnowledgeTopic.topic_code == topic_code,
         KnowledgeTopic.status == BusinessStatus.YES.value,
     )
+    stmt = _apply_tenant(stmt, KnowledgeTopic, tenant_id)
     topic = (await db.execute(stmt)).scalar_one_or_none()
 
     if topic:
@@ -130,6 +146,7 @@ async def save_topic(
     else:
         topic = KnowledgeTopic(
             id=next_id(),
+            tenant_id=tenant_id or "default",
             scope_code=scope_code,
             topic_code=topic_code,
             topic_name=topic_name,
@@ -151,42 +168,38 @@ async def save_topic(
     }
 
 
-async def delete_topic(db: AsyncSession, topic_code: str) -> bool:
+async def delete_topic(db: AsyncSession, topic_code: str, tenant_id: str | None = None) -> bool:
     from app.db.models.knowledge import KnowledgeTopic
 
-    result = await db.execute(
-        update(KnowledgeTopic)
-        .where(
-            KnowledgeTopic.topic_code == topic_code,
-            KnowledgeTopic.status == BusinessStatus.YES.value,
-        )
-        .values(status=BusinessStatus.NO.value)
+    stmt = update(KnowledgeTopic).where(
+        KnowledgeTopic.topic_code == topic_code,
+        KnowledgeTopic.status == BusinessStatus.YES.value,
     )
+    stmt = _apply_tenant(stmt, KnowledgeTopic, tenant_id)
+    result = await db.execute(stmt.values(status=BusinessStatus.NO.value))
     await db.commit()
-    return result.rowcount > 0
+    return _affected_rows(result) > 0
 
 
-async def bind_topic_to_scope(db: AsyncSession, scope_code: str, topic_code: str) -> bool:
+async def bind_topic_to_scope(
+    db: AsyncSession, scope_code: str, topic_code: str, tenant_id: str | None = None
+) -> bool:
     from app.db.models.knowledge import KnowledgeScope, KnowledgeTopic
 
-    scope = (
-        await db.execute(
-            select(KnowledgeScope).where(
-                KnowledgeScope.scope_code == scope_code,
-                KnowledgeScope.status == BusinessStatus.YES.value,
-            )
-        )
-    ).scalar_one_or_none()
+    scope_stmt = select(KnowledgeScope).where(
+        KnowledgeScope.scope_code == scope_code,
+        KnowledgeScope.status == BusinessStatus.YES.value,
+    )
+    scope_stmt = _apply_tenant(scope_stmt, KnowledgeScope, tenant_id)
+    scope = (await db.execute(scope_stmt)).scalar_one_or_none()
     if not scope:
         return False
-    topic = (
-        await db.execute(
-            select(KnowledgeTopic).where(
-                KnowledgeTopic.topic_code == topic_code,
-                KnowledgeTopic.status == BusinessStatus.YES.value,
-            )
-        )
-    ).scalar_one_or_none()
+    topic_stmt = select(KnowledgeTopic).where(
+        KnowledgeTopic.topic_code == topic_code,
+        KnowledgeTopic.status == BusinessStatus.YES.value,
+    )
+    topic_stmt = _apply_tenant(topic_stmt, KnowledgeTopic, tenant_id)
+    topic = (await db.execute(topic_stmt)).scalar_one_or_none()
     if not topic:
         return False
     topic.scope_code = scope_code
@@ -194,10 +207,13 @@ async def bind_topic_to_scope(db: AsyncSession, scope_code: str, topic_code: str
     return True
 
 
-async def list_topics(db: AsyncSession, scope_code: str = "") -> list[KnowledgeTopic]:
+async def list_topics(
+    db: AsyncSession, scope_code: str = "", tenant_id: str | None = None
+) -> list[KnowledgeTopic]:
     from app.db.models.knowledge import KnowledgeTopic
 
     query = select(KnowledgeTopic).where(KnowledgeTopic.status == BusinessStatus.YES.value)
+    query = _apply_tenant(query, KnowledgeTopic, tenant_id)
     if scope_code:
         query = query.where(KnowledgeTopic.scope_code == scope_code)
     query = query.order_by(KnowledgeTopic.sort_order.asc(), KnowledgeTopic.id.asc())
@@ -205,7 +221,9 @@ async def list_topics(db: AsyncSession, scope_code: str = "") -> list[KnowledgeT
     return list(items)
 
 
-async def list_topic_documents(db: AsyncSession, topic_code: str) -> list[dict]:
+async def list_topic_documents(
+    db: AsyncSession, topic_code: str, tenant_id: str | None = None
+) -> list[dict]:
     from app.db.models.document import Document
     from app.db.models.knowledge import TopicDocumentRelation
 
@@ -217,6 +235,8 @@ async def list_topic_documents(db: AsyncSession, topic_code: str) -> list[dict]:
             TopicDocumentRelation.status == BusinessStatus.YES.value,
         )
     )
+    if tenant_id:
+        query = query.where(Document.tenant_id == tenant_id)
     result = await db.execute(query.order_by(TopicDocumentRelation.relation_score.desc()))
     data = []
     for rel, doc in result:
@@ -244,19 +264,20 @@ async def save_topic_document(
     relation_score: float = 0.0,
     relation_source: str = "manual",
     reason: str = "",
+    tenant_id: str | None = None,
 ) -> dict:
     from app.db.models.document import Document
     from app.db.models.knowledge import KnowledgeTopic, TopicDocumentRelation
 
-    topic = (
-        await db.execute(
-            select(KnowledgeTopic).where(
-                KnowledgeTopic.topic_code == topic_code,
-                KnowledgeTopic.status == BusinessStatus.YES.value,
-            )
-        )
-    ).scalar_one_or_none()
-    doc = (await db.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one_or_none()
+    topic_stmt = select(KnowledgeTopic).where(
+        KnowledgeTopic.topic_code == topic_code,
+        KnowledgeTopic.status == BusinessStatus.YES.value,
+    )
+    topic_stmt = _apply_tenant(topic_stmt, KnowledgeTopic, tenant_id)
+    topic = (await db.execute(topic_stmt)).scalar_one_or_none()
+    doc_stmt = select(Document).where(Document.doc_id == doc_id)
+    doc_stmt = _apply_tenant(doc_stmt, Document, tenant_id)
+    doc = (await db.execute(doc_stmt)).scalar_one_or_none()
 
     if not topic or not doc:
         raise ValueError("Topic or Document not found")
@@ -279,7 +300,7 @@ async def save_topic_document(
         )
         db.add(rel)
     else:
-        rel.relation_score = relation_score
+        rel.relation_score = Decimal(str(relation_score))
         rel.relation_source = relation_source
         rel.reason = reason
     await db.commit()
@@ -291,11 +312,15 @@ async def save_topic_document(
     }
 
 
-async def remove_topic_document(db: AsyncSession, topic_code: str, doc_id: str) -> bool:
+async def remove_topic_document(
+    db: AsyncSession, topic_code: str, doc_id: str, tenant_id: str | None = None
+) -> bool:
     from app.db.models.document import Document
     from app.db.models.knowledge import TopicDocumentRelation
 
-    doc = (await db.execute(select(Document).where(Document.doc_id == doc_id))).scalar_one_or_none()
+    doc_stmt = select(Document).where(Document.doc_id == doc_id)
+    doc_stmt = _apply_tenant(doc_stmt, Document, tenant_id)
+    doc = (await db.execute(doc_stmt)).scalar_one_or_none()
     if not doc:
         return False
     result = await db.execute(
@@ -308,4 +333,4 @@ async def remove_topic_document(db: AsyncSession, topic_code: str, doc_id: str) 
         .values(status=BusinessStatus.NO.value)
     )
     await db.commit()
-    return result.rowcount > 0
+    return _affected_rows(result) > 0
