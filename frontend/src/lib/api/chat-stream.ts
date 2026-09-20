@@ -22,8 +22,12 @@ export const chatStreamApi = {
       let attempt = 0;
 
       const wrappedHandlers: StreamHandlers = {
-        onEvent: (event) => {
+        // 按帧计数（见 StreamHandlers.onFrame 的说明）：解析失败的帧也要算已消费，
+        // 否则 ?resume=N 会把坏帧无限重放。
+        onFrame: () => {
           consumed += 1;
+        },
+        onEvent: (event) => {
           if (event.type === 'done') sawDone = true;
           if (event.type === 'error') sawError = true;
           handlers.onEvent?.(event);
@@ -45,7 +49,7 @@ export const chatStreamApi = {
             headers: {
               'Content-Type': 'application/json',
               Accept: 'text/event-stream',
-              ...buildAuthHeaders()
+              ...buildAuthHeaders({}, '/api/chat/stream')
             },
             body: JSON.stringify(payload),
             signal: controller.signal
@@ -69,7 +73,7 @@ export const chatStreamApi = {
             return;
           }
           // 客户端错误（4xx，如 400 参数校验失败、401 未认证、403 禁止访问、404、422、429 等）非网络/服务端抖动，不应重试，立即向上抛出
-          if (error instanceof APIError && error.status >= 400 && error.status < 500) {
+          if (error instanceof APIError && error.status !== undefined && error.status >= 400 && error.status < 500) {
             throw error;
           }
           if (attempt >= MAX_RETRIES) {
