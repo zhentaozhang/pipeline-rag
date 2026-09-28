@@ -1,4 +1,11 @@
---extra-index-url https://download.pytorch.org/whl/cpu
+# 索引源由构建参数 / 环境变量控制，避免硬编码外部主机导致容器网络不可达：
+#   PIP_INDEX_URL / PIP_EXTRA_INDEX_URL / HTTP(S)_PROXY
+#
+# torch 固定用 PyTorch CPU 索引（make jev-lock 带 --torch-backend cpu）：
+# 容器内 JEV_DEVICE=cpu（见 Dockerfile），CUDA 轮子只会白拉 nvidia-* 全套
+# 数 GB，把 GitHub runner 约 14GB 磁盘撑爆。本地要装 CUDA 版可自行指定：
+#   uv pip install --index-strategy unsafe-best-match \
+#     -r requirements.txt -c requirements.constraints.txt
 torch>=2.0.0
 transformers>=4.40.0
 accelerate>=0.28.0
