@@ -1,8 +1,20 @@
+"""会话、轮次、记忆与飞书绑定等对话域表模型。"""
+
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.models.base import TimestampMixin
@@ -19,6 +31,7 @@ class ConversationSession(Base, TimestampMixin):
         String(64), default="default", server_default="default", nullable=False, index=True
     )
     conversation_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    user_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(256), nullable=True)
     chat_mode: Mapped[str] = mapped_column(String(32), default="auto")
     memory_strategy: Mapped[str] = mapped_column(String(32), default="summary_compression")
@@ -26,6 +39,16 @@ class ConversationSession(Base, TimestampMixin):
     is_pinned: Mapped[bool] = mapped_column(Boolean, default=False)
     pinned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[int | None] = mapped_column(Integer, default=1, nullable=True)
+
+    # 与 0005_tenant_indexes 迁移保持一致：会话列表按 (租户, 用户, 更新时间倒序) 过滤。
+    __table_args__ = (
+        Index(
+            "ix_conversation_session_tenant_user_updated",
+            "tenant_id",
+            "user_id",
+            "updated_at",
+        ),
+    )
 
 
 class ChatDialogue(Base, TimestampMixin):
@@ -82,7 +105,7 @@ class ConversationMemory(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     conversation_id: Mapped[str] = mapped_column(
-        "dialogue_code", String(64), nullable=False, index=True
+        "dialogue_code", String(64), nullable=False, unique=True, index=True
     )
     covered_exchange_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     covered_exchange_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -92,3 +115,36 @@ class ConversationMemory(Base, TimestampMixin):
     summary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_source_edit_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[int | None] = mapped_column(Integer, default=1, nullable=True)
+
+
+class ConversationSummarySnapshot(Base, TimestampMixin):
+    """摘要快照（append-only）：每次压缩追加一版，指针表只镜像最新一版。"""
+
+    __tablename__ = "pipeline_rag_chat_summary_snapshot"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        "dialogue_code", String(64), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    covered_exchange_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    covered_exchange_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    summary_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class FeishuBinding(Base):
+    """飞书 IM 会话 ↔ 平台会话映射（P3-4）：(chat_id, open_id) 维度独立上下文"""
+
+    __tablename__ = "feishu_binding"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    chat_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    open_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    conversation_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (UniqueConstraint("chat_id", "open_id", name="uk_feishu_binding_chat_open"),)

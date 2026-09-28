@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from typing import Any
 
-import bcrypt
 import jwt
 import structlog
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin_auth import (
@@ -19,10 +18,13 @@ from app.api.admin_auth import (
     is_token_revoked,
 )
 from app.api.deps import get_identity
-from app.api.schemas.response import ApiResponse
+from app.api.schemas.auth_schema import ChatLoginRequest, ChatTokenResponse
+from app.api.schemas.response import ApiEnvelope, ApiResponse
 from app.common.exceptions import AuthException
+from app.common.password import verify_password
 from app.common.tenant import SYSTEM_IDENTITY, Identity, reset_identity, set_identity
 from app.config import get_settings
+from app.db.repositories.auth_repository import AuthRepository
 from app.db.session import get_db
 
 logger = structlog.get_logger(__name__)
@@ -32,25 +34,6 @@ router = APIRouter()
 
 CHAT_AUTH_PREFIX = "/api/chat"
 AUTH_ME_PATH = "/api/auth/me"
-
-
-class ChatLoginRequest(BaseModel):
-    tenant_code: str = Field(..., alias="tenantCode", min_length=1, max_length=64)
-    username: str = Field(..., min_length=1, max_length=128)
-    password: str = Field(..., min_length=1, max_length=256)
-    model_config = {"populate_by_name": True}
-
-
-class ChatTokenResponse(BaseModel):
-    tenantId: str
-    tenantName: str
-    userId: str
-    username: str
-    displayName: str
-    role: str
-    token: str
-    tokenType: str = "bearer"
-    tokenExpireMinutes: int
 
 
 def _unauthorized(message: str) -> JSONResponse:
@@ -68,10 +51,10 @@ def _extract_bearer(request: Request) -> str:
     "/login",
     summary="聊天用户登录",
     description="按租户编码 + 用户名密码登录，返回聊天端 JWT。",
+    response_model=ApiEnvelope[Any],
 )
 async def chat_login(request: ChatLoginRequest, db: AsyncSession = Depends(get_db)) -> dict:
     """POST /api/auth/login"""
-    from app.db.repositories.auth_repository import AuthRepository
 
     tenant_code = request.tenant_code.strip()
     tenant = await AuthRepository.get_active_tenant(db, tenant_code)
@@ -81,13 +64,11 @@ async def chat_login(request: ChatLoginRequest, db: AsyncSession = Depends(get_d
     user = await AuthRepository.get_active_app_user(db, tenant.code, request.username.strip())
 
     password_valid = False
-    try:
-        if user and user.password_hash:
-            password_valid = bcrypt.checkpw(
-                request.password.encode("utf-8"), user.password_hash.encode("utf-8")
-            )
-    except (ValueError, TypeError):
-        password_valid = False
+    if user and user.password_hash:
+        # 超长口令（>72 字节）与非法哈希格式都收敛成 False，不抛异常：
+        # bcrypt 5.0 起超长输入直接 raise ValueError，靠 except 兜会把
+        # "口令错了"和"哈希坏了"混在一起，这里交给 verify_password 统一处理。
+        password_valid = verify_password(request.password, user.password_hash)
 
     if user is None or not password_valid:
         raise AuthException("租户或账号密码不正确")
@@ -100,6 +81,7 @@ async def chat_login(request: ChatLoginRequest, db: AsyncSession = Depends(get_d
         role=role,
         token_type="chat",
         audience=settings.jwt.chat_audience,
+        display_name=user.display_name or user.external_id,
     )
     return ApiResponse.ok(
         data=ChatTokenResponse(
@@ -115,7 +97,11 @@ async def chat_login(request: ChatLoginRequest, db: AsyncSession = Depends(get_d
     )
 
 
-@router.get("/me", summary="当前聊天用户身份")
+@router.get(
+    "/me",
+    summary="当前聊天用户身份",
+    response_model=ApiEnvelope[Any],
+)
 async def chat_me(identity: Identity = Depends(get_identity)) -> dict:
     """GET /api/auth/me"""
     return ApiResponse.ok(

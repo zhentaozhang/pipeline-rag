@@ -1,8 +1,10 @@
+"""文档、分块、任务、策略与父块等文档域表模型。"""
+
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.models.base import TimestampMixin
@@ -36,7 +38,7 @@ class Document(Base, TimestampMixin):
     structure_level: Mapped[int] = mapped_column(Integer, nullable=True)
     content_quality_level: Mapped[int] = mapped_column(Integer, nullable=True)
     parse_text_path: Mapped[str] = mapped_column(String(512), nullable=True)
-    parse_error_msg: Mapped[str] = mapped_column(Text, nullable=True)
+    parse_error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
     knowledge_scope_code: Mapped[str] = mapped_column(String(64), nullable=True)
     knowledge_scope_name: Mapped[str] = mapped_column(String(128), nullable=True)
     business_category: Mapped[str] = mapped_column(String(128), nullable=True)
@@ -50,6 +52,9 @@ class Document(Base, TimestampMixin):
 
     chunks: Mapped[list[DocumentChunk]] = relationship(back_populates="document")
     tasks: Mapped[list[DocumentTask]] = relationship(back_populates="document")
+
+    # 与 0005_tenant_indexes 迁移保持一致：文档列表按租户 + 更新时间倒序。
+    __table_args__ = (Index("ix_pipeline_rag_document_tenant_updated", "tenant_id", "updated_at"),)
 
 
 class DocumentProfile(Base, TimestampMixin):
@@ -114,6 +119,15 @@ class DocumentChunk(Base, TimestampMixin):
     status: Mapped[int] = mapped_column(Integer, default=1, nullable=True)
 
     document: Mapped[Document] = relationship(back_populates="chunks")
+
+    # 与 0005_tenant_indexes 迁移保持一致：按租户 + 文档取切片。
+    __table_args__ = (
+        Index(
+            "ix_pipeline_rag_document_chunk_tenant_document",
+            "tenant_id",
+            "document_id",
+        ),
+    )
 
 
 class DocumentTask(Base, TimestampMixin):
