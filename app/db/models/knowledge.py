@@ -1,8 +1,10 @@
+"""知识域、主题与文档关联表模型。"""
+
 from __future__ import annotations
 
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, Integer, Numeric, String, Text
+from sqlalchemy import BigInteger, Index, Integer, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.models.base import TimestampMixin
@@ -27,6 +29,9 @@ class KnowledgeScope(Base, TimestampMixin):
     sort_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[int] = mapped_column(Integer, default=1, nullable=True)
 
+    # 与 0005_tenant_indexes 迁移保持一致：按租户 + 状态筛知识域。
+    __table_args__ = (Index("ix_knowledge_scope_tenant_status", "tenant_id", "status"),)
+
 
 class KnowledgeTopic(Base, TimestampMixin):
     """知识主题（Topic）"""
@@ -47,6 +52,9 @@ class KnowledgeTopic(Base, TimestampMixin):
     execution_preference: Mapped[str | None] = mapped_column(Text, nullable=True)
     sort_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[int] = mapped_column(Integer, default=1, nullable=True)
+
+    # 与 0005_tenant_indexes 迁移保持一致：按租户 + 状态筛知识点。
+    __table_args__ = (Index("ix_knowledge_topic_tenant_status", "tenant_id", "status"),)
 
 
 class TopicDocumentRelation(Base, TimestampMixin):
