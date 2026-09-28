@@ -1,0 +1,72 @@
+# jev_service 依赖版本约束（供 make jev-lock 使用）
+# 由上一版 requirements.lock.txt 的已冻结版本派生：重新生成锁时把这些版本钉住，
+# 保证切换 torch 轮子（CUDA → CPU）时其余依赖一个都不漂移。
+# 其中 cuda-bindings / nvidia-* / triton 是 CUDA 轮子的传递依赖，切到 CPU 轮后
+# 自然不再被解析到；保留在这里只是让约束文件记录"上一版冻结的完整集合"。
+# 升级依赖时先改 requirements.txt，再按需调整本文件，然后 make jev-lock。
+accelerate==1.15.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+certifi==2026.10.23
+click==8.5.0
+cuda-bindings==13.4.4
+cuda-pathfinder==1.8.4
+cuda-toolkit==13.0.3.0
+fastapi==0.162.0
+filelock==4.2.4
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.7.0
+httpcore==1.0.9
+httpcore2==2.16.0
+httpx==0.28.1
+httpx2==2.16.0
+huggingface-hub==2.3.0
+idna==3.20
+jinja2==3.1.6
+markdown-it-py==4.2.0
+markupsafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+networkx==3.7
+numpy==2.5.4
+nvidia-cublas==13.1.1.3
+nvidia-cuda-cupti==13.0.85
+nvidia-cuda-nvrtc==13.0.88
+nvidia-cuda-runtime==13.0.96
+nvidia-cudnn-cu13==9.24.0.43
+nvidia-cufft==12.0.0.61
+nvidia-cufile==1.15.1.6
+nvidia-curand==10.4.0.35
+nvidia-cusolver==12.0.4.66
+nvidia-cusparse==12.6.3.3
+nvidia-cusparselt-cu13==0.8.1
+nvidia-nccl-cu13==2.30.7
+nvidia-nvjitlink==13.4.92
+nvidia-nvshmem-cu13==3.4.5
+nvidia-nvtx==13.0.85
+opentelemetry-api==1.45.1
+packaging==26.3
+psutil==7.2.2
+pydantic==2.14.1
+pydantic-core==2.50.1
+pygments==2.21.0
+pyyaml==6.0.3
+regex==2026.9.29
+rich==15.0.0
+safetensors==0.8.0
+setuptools==84.2.1
+shellingham==1.5.4
+starlette==1.9.0
+sympy==1.14.0
+tokenizers==0.23.3
+torch==2.14.1
+tqdm==4.70.1
+transformers==5.20.2
+triton==3.8.0
+truststore==0.10.5
+typer==0.27.3
+typing-extensions==4.16.0
+typing-inspection==0.4.4
+uvicorn==0.54.0
