@@ -30,3 +30,22 @@ services:
     ports:
       - "9000:9000"   # API
       - "9001:9001"   # Console UI
+
+  jev-service:
+    environment:
+      - JEV_DEVICE=cpu
+    volumes:
+      - ./jev_service:/app
+    deploy:
+      resources:
+        limits:
+          # 必须与 docker-compose.yml 用同一个变量：override 是自动合并的，
+          # 这里写死 8G 会把上层的 ${JEV_MEMORY_LIMIT:-8G} 完全遮住，
+          # 导致 JEV_MEMORY_LIMIT 在任何场景（含 CI）都不生效。
+          memory: ${JEV_MEMORY_LIMIT:-8G}
+    healthcheck:
+      disable: true
+
+
+
+
