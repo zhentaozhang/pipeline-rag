@@ -25,7 +25,7 @@ def make_properties(**overrides):
 @pytest.fixture
 def extractor(monkeypatch):
     monkeypatch.setattr(
-        "app.document.structure.extractors.get_settings",
+        "app.document.structure.extractors.signal_extractor.get_settings",
         lambda: types.SimpleNamespace(structure=make_properties()),
     )
     return DocumentStructureSignalExtractor()
@@ -289,6 +289,38 @@ class TestExtractAmbiguousHeading:
         kinds = [s.kind for s in batch.signals]
         assert kinds[1] == DocumentStructureSignalKind.LIST_ITEM
         assert kinds[2] == DocumentStructureSignalKind.LIST_ITEM
+
+    def test_paren_enumerator_is_list_item(self, extractor):
+        """`（1）` 和 `①` 此前没有任何 pattern 命中，全部落兜底 BODY。"""
+        text = "\n（1）提交报销申请单\n（2）上传营业执照扫描件"
+        batch = extractor.extract("", text)
+        sigs = [s for s in batch.signals if s.kind == DocumentStructureSignalKind.LIST_ITEM]
+        assert len(sigs) == 2
+        assert sigs[0].reasons == ["paren-enumerator-list"]
+        assert sigs[0].node_code == "1"
+
+    def test_circled_enumerator_is_list_item(self, extractor):
+        text = "\n① 依次点击设置与安全"
+        batch = extractor.extract("", text)
+        sigs = [s for s in batch.signals if s.kind == DocumentStructureSignalKind.LIST_ITEM]
+        assert len(sigs) == 1
+        assert sigs[0].reasons == ["paren-enumerator-list"]
+
+    def test_paren_chinese_outline_heading(self, extractor):
+        text = "\n（一）适用范围\n本制度适用于全体员工"
+        batch = extractor.extract("", text)
+        sigs = [s for s in batch.signals if s.kind == DocumentStructureSignalKind.HEADING_CANDIDATE]
+        assert len(sigs) == 1
+        assert sigs[0].reasons == ["paren-chinese-ambiguous-heading"]
+
+    def test_action_line_is_not_heading(self, extractor):
+        """孤立动作行不能因为"短且无标点"被当成标题。"""
+        text = "\n1. 打开配置文件\n这里解释这个配置文件的用途"
+        batch = extractor.extract("", text)
+        target = [s for s in batch.signals if s.normalized_text == "1. 打开配置文件"]
+        assert len(target) == 1
+        assert target[0].kind == DocumentStructureSignalKind.LIST_ITEM
+        assert target[0].reasons == ["single-digit-action-list"]
 
     def test_repeated_header_noise(self, extractor):
         text = "内部资料 | 第1页\n内部资料 | 第1页\n内部资料 | 第1页\n正文开始"
