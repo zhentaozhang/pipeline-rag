@@ -1,4 +1,3 @@
-
 from app.document.structure.line_classifier import DocumentLineClassifier
 
 C = DocumentLineClassifier
@@ -145,11 +144,60 @@ class TestBullets:
         r = C.classify("+ 条目三")
         assert r.kind == "LIST_ITEM"
 
+    def test_middle_dot_bullet(self):
+        assert C.classify("• 每周五提交周报").kind == "LIST_ITEM"
+
     def test_checkbox(self):
         r = C.classify("- [x] 已完成任务")
         assert r.kind == "LIST_ITEM"
         r = C.classify("* [ ] 待办任务")
         assert r.kind == "LIST_ITEM"
+
+
+class TestParenEnumerators:
+    """`（1）` / `①②` 是列表项；`（一）` 看是否是动作。
+
+    这三类序号此前没有任何 pattern 命中，全部落到兜底 BODY——文档里成组的
+    `（1）（2）（3）` 被整段判成正文，是漏判 list_item 的主要来源。
+    """
+
+    def test_paren_digit_is_list(self):
+        assert C.classify("（1）提交报销申请单").kind == "LIST_ITEM"
+
+    def test_halfwidth_paren_digit_is_list(self):
+        assert C.classify("(2) 上传营业执照扫描件").kind == "LIST_ITEM"
+
+    def test_circled_enumerator_is_list(self):
+        assert C.classify("① 依次点击设置与安全").kind == "LIST_ITEM"
+
+    def test_paren_chinese_outline_heading(self):
+        assert C.classify("（一）适用范围").kind == "HEADING"
+
+    def test_paren_chinese_outline_action_is_list(self):
+        assert C.classify("（一）打开配置文件").kind == "LIST_ITEM"
+
+
+class TestActionGuard:
+    """长度和标点都像标题的动作行必须是 list_item。
+
+    `1. 适用范围` 和 `1. 打开配置文件` 在长度/标点判据下完全一致，只能靠"是不是
+    动作"区分；缺这条守卫时孤立的步骤行会被判成标题（2026-11-24 评测实测 9 条）。
+    """
+
+    def test_digit_action_is_list(self):
+        assert C.classify("1. 打开配置文件").kind == "LIST_ITEM"
+
+    def test_digit_noun_is_heading(self):
+        assert C.classify("1. 适用范围").kind == "HEADING"
+
+    def test_chinese_outline_action_is_list(self):
+        assert C.classify("一、重启 nginx 服务").kind == "LIST_ITEM"
+
+    def test_looks_like_action_detects_verb_prefix(self):
+        assert C._looks_like_action("打开配置文件")
+        assert C._looks_like_action("检查依赖是否安装")
+        assert not C._looks_like_action("适用范围")
+        assert not C._looks_like_action("")
 
 
 class TestLooksLikeHeadingContent:
