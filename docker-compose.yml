@@ -27,11 +27,11 @@ services:
     container_name: pipeline-rag-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-pipeline-rag123}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置：请在 .env 中配置（历史上默认 pipeline-rag123，等于所有部署共用同一口令）}
       MYSQL_DATABASE: ${MYSQL_DB:-pipeline_rag}
       # 应用用户（须非 root；MySQL 镜像不接受 MYSQL_USER=root）
       MYSQL_USER: ${MYSQL_USER:-pipeline_rag}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-pipeline-rag123}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置：请在 .env 中配置（历史上默认 pipeline-rag123，等于所有部署共用同一口令）}
       MYSQL_CHARSET: utf8mb4
       MYSQL_COLLATION: utf8mb4_unicode_ci
     volumes:
@@ -45,6 +45,10 @@ services:
       timeout: 5s
       retries: 5
     logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
   # ── PostgreSQL 16 + PGVector（向量检索）──────────────────────────────────
   postgres:
@@ -54,7 +58,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-pipeline_rag_vector}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pipeline-rag123}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 未设置：请在 .env 中配置}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -63,10 +67,21 @@ services:
       timeout: 5s
       retries: 5
     logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
-  # ── Elasticsearch 8.13（关键词检索 + IK 分词）────────────────────────────
+  # ── Elasticsearch 8.13（关键词检索 + IK 分词预烘焙）─────────────────────
   elasticsearch:
-    image: elasticsearch:8.13.4
+    build:
+      context: ./docker
+      dockerfile: Dockerfile.elasticsearch
+      args:
+        IK_PLUGIN_URL: ${ES_IK_PLUGIN_URL:-https://get.infini.cloud/elasticsearch/analysis-ik/8.13.4}
+        HTTP_PROXY: ${ES_HTTP_PROXY:-}
+        HTTPS_PROXY: ${ES_HTTP_PROXY:-}
+    image: pipeline-rag-elasticsearch:8.13.4
     container_name: pipeline-rag-es
     restart: unless-stopped
     environment:
@@ -74,43 +89,19 @@ services:
       - xpack.security.enabled=false
       - ES_JAVA_OPTS=${ES_JAVA_OPTS:--Xms512m -Xmx1g}
       - "cluster.name=pipeline-rag-es"
-      # IK 插件来源（国内 CDN）；如需经宿主代理下载，设置 ES_HTTP_PROXY
-      - IK_PLUGIN_URL=${ES_IK_PLUGIN_URL:-https://get.infini.cloud/elasticsearch/analysis-ik/8.13.4}
-      - HTTPS_PROXY=${ES_HTTP_PROXY:-}
-      - HTTP_PROXY=${ES_HTTP_PROXY:-}
-      # 健康检查 curl 必须绕过代理访问容器本地 9200
-      - NO_PROXY=localhost,127.0.0.1
-      - no_proxy=localhost,127.0.0.1
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command: >
-      bash -c '
-        IK_DIR=/usr/share/elasticsearch/plugins/ik;
-        if [ ! -f "$$IK_DIR/plugin-descriptor.properties" ]; then
-          echo "Installing IK analysis plugin via curl...";
-          rm -rf "$$IK_DIR"; mkdir -p "$$IK_DIR";
-          PROXY_OPT=""; [ -n "$$HTTPS_PROXY" ] && PROXY_OPT="-x $$HTTPS_PROXY";
-          if ( timeout 300 curl -fL $$PROXY_OPT --retry 3 --retry-delay 2 -o /tmp/ik.zip "$$IK_PLUGIN_URL" \
-               && unzip -o /tmp/ik.zip -d "$$IK_DIR" ); then
-            echo "IK plugin installed at $$IK_DIR";
-          else
-            echo "WARN: IK plugin install failed — 继续启动 ES（中文分词降级为默认分析器）";
-            rm -rf "$$IK_DIR";
-          fi;
-        fi;
-        /usr/local/bin/docker-entrypoint.sh eswrapper
-      '
     volumes:
       - es_data:/usr/share/elasticsearch/data
-      - es_plugins:/usr/share/elasticsearch/plugins
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
       interval: 15s
       timeout: 10s
       retries: 5
-      # IK 插件为 best-effort 安装（最长 180s），期间不计入失败
-      start_period: 240s
+      start_period: 30s
     logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
   # ── Neo4j 5.20（文档结构图谱）───────────────────────────────────────────
   neo4j:
@@ -118,7 +109,7 @@ services:
     container_name: pipeline-rag-neo4j
     restart: unless-stopped
     environment:
-      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-pipeline-rag123}
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?NEO4J_PASSWORD 未设置：请在 .env 中配置}
       NEO4J_PLUGINS: '["apoc"]'
     volumes:
       - neo4j_data:/data
@@ -129,6 +120,10 @@ services:
       timeout: 10s
       retries: 5
     logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
   # ── Redis 7.2（缓存 + 分布式锁 + Celery Broker）─────────────────────────
   redis:
@@ -144,6 +139,10 @@ services:
       timeout: 5s
       retries: 5
     logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 1G
 
   # ── MinIO（对象存储）───────────────────────────────────────────────────
   minio:
@@ -152,7 +151,7 @@ services:
     restart: unless-stopped
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY 未设置：请在 .env 中配置（minioadmin 是公开默认凭据）}
     command: server /data --console-address ":9001"
     volumes:
       - minio_data:/data
@@ -183,15 +182,22 @@ services:
     healthcheck:
       disable: true
     logging: *default-logging
+    # 容器内以非 root（appuser，uid 10001）运行，不需要任何 Linux capability：
+    # 全部丢弃，并禁止 setuid 提权。加在业务镜像的四个服务上（infra 镜像
+    # mysql/postgres/es 的 entrypoint 依赖 CAP_CHOWN/gosu，不能照抄）。
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   # ── FastAPI App（Python）─────────────────────────────────────────────────
   app:
-    # ⚠️ 单实例部署约束：SSE 会话状态为进程内实现（ChatRuntimeRegistry），
-    #    禁止多副本 / 多 worker 扩缩容；需水平扩展时先迁移会话状态至 Redis。
+    # 已完成多 Worker 并发改造：DB 短事务解耦 + Redis 租约锁 + Redis Pub/Sub 广播取消，安全支持 4 Worker 并行
     build: *app-build
     image: pipeline-rag-app:latest
     container_name: pipeline-rag
     restart: unless-stopped
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 4 --timeout-graceful-shutdown 60
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -200,6 +206,8 @@ services:
       postgres:
         condition: service_healthy
       elasticsearch:
+        condition: service_healthy
+      neo4j:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -219,9 +227,29 @@ services:
       # Celery broker/backend 默认为 localhost，容器内必须显式指向 redis 服务名
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      # JEV System 1 决策服务容器内网络解析
+      JEV_BASE_URL: http://jev-service:8080
+      # 多进程指标聚合目录：uvicorn --workers 4 下 /metrics 才能看到全部 worker。
+      # 目录由 Dockerfile 创建并 chown 给 appuser，entrypoint 启动时清空旧 .db。
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus-multiproc
+      # SNOWFLAKE_WORKER_ID 未设置：由 app/infra/id_generator.py 用文件锁槽位
+      # 自动分配（0~31 互不重复）。如需固定编号可显式设置，但每个进程必须不同。
+      SNOWFLAKE_SLOT_DIR: /tmp/snowflake-slots
     ports:
       - "${APP_PORT:-8080}:8080"
     logging: *default-logging
+    # 容器内以非 root（appuser，uid 10001）运行，不需要任何 Linux capability：
+    # 全部丢弃，并禁止 setuid 提权。加在业务镜像的四个服务上（infra 镜像
+    # mysql/postgres/es 的 entrypoint 依赖 CAP_CHOWN/gosu，不能照抄）。
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 4G
 
   # ── Celery Worker（异步任务）────────────────────────────────────────────
   celery-worker:
@@ -238,6 +266,8 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
+      neo4j:
+        condition: service_healthy
       redis:
         condition: service_healthy
       minio:
@@ -253,10 +283,26 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      JEV_BASE_URL: http://jev-service:8080
+      # 同一容器内的 prefork 子进程共享 /tmp，靠文件锁拿到互不相同的 worker 槽位；
+      # 跨容器由 datacenter_id（hostname 哈希）区分。
+      SNOWFLAKE_SLOT_DIR: /tmp/snowflake-slots
     command: celery -A app.celery_app worker -l info -c 4 --without-gossip --without-mingle
     healthcheck:
       disable: true
     logging: *default-logging
+    # 容器内以非 root（appuser，uid 10001）运行，不需要任何 Linux capability：
+    # 全部丢弃，并禁止 setuid 提权。加在业务镜像的四个服务上（infra 镜像
+    # mysql/postgres/es 的 entrypoint 依赖 CAP_CHOWN/gosu，不能照抄）。
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 4G
 
   # ── Celery Beat（定时调度：文档孤儿清理等）─────────────────────────────
   celery-beat:
@@ -280,17 +326,90 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      # beat 本身不写库，但会 import app 模块（可能间接触发 get_id_generator），
+      # 给它独立槽位目录，避免和 worker 抢同一批 slot 文件。
+      SNOWFLAKE_SLOT_DIR: /tmp/snowflake-slots
     command: celery -A app.celery_app beat -l info --schedule=/tmp/celerybeat-schedule
     healthcheck:
       disable: true
     logging: *default-logging
+    # 容器内以非 root（appuser，uid 10001）运行，不需要任何 Linux capability：
+    # 全部丢弃，并禁止 setuid 提权。加在业务镜像的四个服务上（infra 镜像
+    # mysql/postgres/es 的 entrypoint 依赖 CAP_CHOWN/gosu，不能照抄）。
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # ── JEV 本地判断模型服务（System 1 决策层）─────────────────────────────
+  jev-service:
+    build:
+      context: ./jev_service
+      args:
+        PIP_INDEX_URL: ${JEV_PIP_INDEX_URL:-https://pypi.org/simple}
+        PIP_EXTRA_INDEX_URL: ${JEV_PIP_EXTRA_INDEX_URL:-}
+        HTTP_PROXY: ${JEV_HTTP_PROXY:-}
+        HTTPS_PROXY: ${JEV_HTTP_PROXY:-}
+    container_name: pipeline-rag-jev
+    restart: unless-stopped
+    environment:
+      JEV_MODEL: ${JEV_MODEL:-Qwen/Qwen2.5-1.5B-Instruct}
+      # 推理设备：cpu（默认）/ cuda（需 GPU 直通，见下方注释）/ mps（Apple Silicon）
+      JEV_DEVICE: ${JEV_DEVICE:-cpu}
+      # 单次前向可容纳的问题数（judger 批处理）：越大前向次数越少，内存/显存峰值越高
+      JEV_BATCH_CHUNK: ${JEV_BATCH_CHUNK:-8}
+      # 推理精度：auto（默认，按设备能力选择）/ bfloat16 / float16 / float32。
+      # CPU 且无 AVX512-BF16 时 auto 会选 float32——bf16 在该环境下需软件模拟，
+      # 实测同一镜像、同一 commit 会慢 6 倍以上并打穿决策门禁的客户端超时。
+      JEV_DTYPE: ${JEV_DTYPE:-auto}
+      # 单次推理的服务端硬超时（秒）；CPU 上 5 问题批量前向可能超过 60s
+      JEV_INFER_TIMEOUT_SECONDS: ${JEV_INFER_TIMEOUT_SECONDS:-60}
+      # 生成类问题的最大 token 上限（judger 只取最后一个位置 logits，主要用于截断超长 state）
+      JEV_MAX_TOKENS: ${JEV_MAX_TOKENS:-4096}
+      # torch 线程数。留空=torch 默认（按 os.cpu_count()，容器里是宿主机核数，
+      # 会超过下面的 cpus 配额导致争抢）；设为与 cpus 配额一致可显著降低前向耗时。
+      JEV_THREADS: ${JEV_THREADS:-4}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+    volumes:
+      - jev_model_cache:/data/cache
+    ports:
+      - "${JEV_PORT:-8085}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          # CPU 配额必须可覆盖：docker 拒绝创建 cpus 配额超过宿主核数的容器
+          # （`range of CPUs is from 0.01 to 2.00, as there are only 2 CPUs available`）。
+          # GitHub 托管 runner 已收窄到 2 vCPU，写死 4.0 会让容器根本起不来，
+          # 表现为 decision-ab 的 "Start local JEV service" 直接失败。
+          # 留空会让 compose 解析报错（strconv.ParseFloat: parsing ""），故必须有默认值。
+          cpus: ${JEV_CPUS:-4.0}
+          # 8G：1.5B 模型 float32 权重约 6.2GB，加上 torch 运行时与激活值约 7GB，
+          # 4G 会在模型加载阶段被 OOM kill。CPU 默认精度为 float32（见 JEV_DTYPE）。
+          # 若显式指定 JEV_DTYPE=bfloat16/float16，可下调到 4G。
+          memory: ${JEV_MEMORY_LIMIT:-8G}
+        # ── 可选：NVIDIA GPU 直通（默认注释；CPU 为默认）──────────────────────
+        # 宿主安装 nvidia-container-toolkit 后取消注释，并将上方 JEV_DEVICE 设为 cuda：
+        # reservations:
+        #   devices:
+        #     - driver: nvidia
+        #       count: all
+        #       capabilities: [gpu]
+        # Apple Silicon（M 系列）无需直通，直接设 JEV_DEVICE=mps 即可。
+        # 【注意】无 GPU 的宿主切勿取消注释，否则容器无法启动。
 
 volumes:
   mysql_data:
   postgres_data:
   es_data:
-  es_plugins:
   neo4j_data:
   neo4j_logs:
   redis_data:
   minio_data:
+  jev_model_cache:
