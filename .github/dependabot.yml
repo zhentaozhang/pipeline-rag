@@ -1,0 +1,60 @@
+version: 2
+
+# 依赖漂移是本项目已经踩过的坑：uv.lock 里 langgraph 是 1.2.x，而 pyproject 只
+# 写了 >=0.2.0；CI 基础镜像与 apt 包（tesseract / libreoffice / poppler）也没有
+# 任何锁定。这里把"能自动提 PR 的部分"接上，剩下的靠 CI 夜间跑兜底暴露。
+
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    # 主版本升级单独一个 PR：一次升多个大版本无法二分定位回归。
+    groups:
+      patch-and-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "chore(deps)"
+
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      patch-and-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "chore(deps-fe)"
+
+  - package-ecosystem: "pip"
+    directory: "/jev_service"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(deps-jev)"
+    # jev_service 用 requirements.lock.txt 固定 torch/transformers，
+    # 这里只盯 requirements.txt 里的直接依赖。
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "transformers"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "chore(ci)"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "chore(docker)"
