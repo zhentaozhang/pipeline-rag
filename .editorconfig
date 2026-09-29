@@ -1,0 +1,26 @@
+root = true
+
+# 统一编辑器行为，避免因缩进/换行/尾随空白的差异产生无意义的 diff。
+# 真实格式化由 ruff format（Python）与 prettier/eslint（frontend）负责，
+# 这里只约束"不归格式化器管"的部分。
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{js,jsx,ts,tsx,json,jsonc,css,scss,html,yml,yaml}]
+indent_size = 2
+
+[*.md]
+# Markdown 里行尾两个空格是有意义的分行语法，不能裁。
+trim_trailing_whitespace = false
+
+[Makefile]
+indent_style = tab
+
+[*.{sh,bash}]
+indent_size = 2
