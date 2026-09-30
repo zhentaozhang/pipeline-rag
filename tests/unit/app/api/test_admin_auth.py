@@ -21,6 +21,15 @@ def _make_request(path: str, auth_header: str | None = None) -> Request:
     return Request(scope)
 
 
+def test_signing_key_missing_fails_closed(monkeypatch):
+    """空密钥必须拒绝签发，而不是用一个空 key 继续签（HS256 空密钥等于无签名）。"""
+    import app.api.admin_auth as auth_mod
+
+    monkeypatch.setattr(auth_mod.settings.jwt, "secret_key", "   ")
+    with pytest.raises(AuthException):
+        create_access_token("admin")
+
+
 def test_create_access_token_roundtrip():
     token = create_access_token("admin")
     payload = decode_access_token(token, audience=get_settings().jwt.admin_audience)
