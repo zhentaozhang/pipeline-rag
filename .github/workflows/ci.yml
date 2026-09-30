@@ -153,67 +153,6 @@ jobs:
           done
           npm run audit:a11y
 
-  # ── 全新库迁移冒烟：upgrade → downgrade → upgrade，并断言与 ORM 一致 ──────
-  migration:
-    runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: ci-root-pass
-          MYSQL_DATABASE: pipeline_rag
-          MYSQL_USER: pipeline_rag
-          MYSQL_PASSWORD: ci-app-pass
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 --protocol=tcp"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=15
-
-    env:
-      MYSQL_HOST: 127.0.0.1
-      MYSQL_PORT: "3306"
-      MYSQL_DB: pipeline_rag
-      MYSQL_USER: pipeline_rag
-      MYSQL_PASSWORD: ci-app-pass
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          # 锁解析器自身也要可复现：与本地 uv --version 对齐，"latest" 会让
-          # 某个早上 uv 静默升级就改变 CI 行为，而仓库里没有任何 diff。
-          version: "0.10.0"
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Install dependencies
-        run: uv sync --frozen --extra dev
-
-      - name: Fresh upgrade on empty DB
-        run: uv run alembic upgrade head
-
-      - name: Downgrade to base
-        run: uv run alembic downgrade base
-
-      - name: Upgrade again
-        run: uv run alembic upgrade head
-
-      - name: Assert schema matches ORM (autogenerate must be empty)
-        run: |
-          uv run alembic revision --autogenerate -m ci_check --rev-id cicheck
-          file=$(ls alembic/versions/cicheck*.py)
-          if grep -qE "op\.(create_table|drop_table|add_column|drop_column|create_index|drop_index|alter_column|create_foreign_key)" "$file"; then
-            echo "::error::ORM 与迁移结果不一致，autogenerate 产生非空变更"
-            cat "$file"
-            exit 1
-          fi
-
   # ── 真实环境集成测试：覆盖 Redis 租约锁 / 记忆管理 / SSE 链路等 ────────────
   integration:
     runs-on: ubuntu-latest
@@ -285,9 +224,6 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --extra dev
-
-      - name: Prepare database schema
-        run: uv run alembic upgrade head
 
       - name: Run integration tests
         run: uv run pytest tests/integration -q

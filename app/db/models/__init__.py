@@ -1,4 +1,4 @@
-"""ORM 模型聚合导入点，供 alembic 与仓储层统一引用。"""
+"""ORM 模型聚合导入点，供建表（app.db.schema）与仓储层统一引用。"""
 
 from app.db.models.app_user import AppUser
 from app.db.models.auth import AdminUser

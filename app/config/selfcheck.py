@@ -174,7 +174,7 @@ def _check_tenant_mode(settings: object, warnings: list[str]) -> None:
     ):
         warnings.append(
             "SECURITY_LEGACY_UNOWNED_SESSIONS_VISIBLE_TO_PLATFORM_ADMIN=true（生产）："
-            "user_id 为空的历史会话对平台管理员开放，迁移完成前请确认无遗留无主会话"
+            "user_id 为空的历史会话对平台管理员开放，请确认无遗留无主会话"
         )
 
 

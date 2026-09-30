@@ -58,33 +58,21 @@ async def seed_admin_user() -> None:
             logger.debug("admin user already exists", username=username)
 
 
-async def assert_session_user_id_column() -> None:
-    """启动自检：确认 conversation_session.user_id 列已存在。
-
-    该列由 alembic 0003_add_session_user_id 建立。历史上这里直接执行
-    ALTER TABLE 做"自愈"，但那会让每个 worker 在启动期发 DDL、与迁移竞争，
-    并把"迁移没跑"这一事实掩盖成一条 warning。现在改为只读校验：
-    缺列即告警并提示执行迁移，不在运行期改 schema。
-    """
-    from sqlalchemy import text
-
+async def seed_default_tenant() -> None:
+    """启动时确保 default 租户存在（登录按租户编码查，缺行会让首次登录失败）。"""
+    from app.db.repositories import AuthRepository
     from app.db.session import get_session_factory
 
     sf = get_session_factory()
     if sf is None:
         return
-    try:
-        async with sf() as session:
-            result = await session.execute(
-                text("SHOW COLUMNS FROM conversation_session LIKE 'user_id'")
+    async with sf() as session:
+        if await AuthRepository.get_active_tenant(session, "default") is None:
+            await AuthRepository.create_tenant(
+                session, tenant_id=1, code="default", name="默认租户"
             )
-            if not result.fetchall():
-                logger.error(
-                    "conversation_session.user_id missing",
-                    hint="请执行 alembic upgrade head（0003_add_session_user_id）",
-                )
-    except Exception as e:
-        logger.warning("session user_id column check failed", error=str(e))
+            await session.commit()
+            logger.info("default tenant created")
 
 
 async def sync_knowledge_routes() -> None:

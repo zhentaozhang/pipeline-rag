@@ -9,7 +9,7 @@ FRONTEND_COMPOSE := docker compose -f docker-compose.frontend.yml
 
 .DEFAULT_GOAL := help
 
-.PHONY: help init build up up-obs down down-all restart logs ps shell migrate verify test test-integration \
+.PHONY: help init build up up-obs down down-all restart logs ps shell verify test test-integration \
         test-cov lint format format-check typecheck check check-all hooks config-check eval-ab \
         obs-up obs-down obs-logs \
         jev-up jev-logs jev-lock \
@@ -147,9 +147,6 @@ ps: ## 查看后端容器状态
 
 shell: ## 进入 app 容器
 	$(BACKEND_COMPOSE) exec app bash
-
-migrate: ## 手动执行数据库迁移（alembic upgrade head）
-	$(BACKEND_COMPOSE) run --rm migrate
 
 verify: ## 后端分层验证（L1-L5）
 	./bin/verify-deploy.sh

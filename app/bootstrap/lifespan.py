@@ -18,9 +18,9 @@ import structlog
 from fastapi import FastAPI
 
 from app.bootstrap.startup import (
-    assert_session_user_id_column,
     cancel_subscriber,
     seed_admin_user,
+    seed_default_tenant,
     sync_knowledge_routes,
 )
 from app.config import get_settings
@@ -80,8 +80,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await seed_admin_user()
     logger.info("admin user ensured")
 
-    # 只读校验会话表 user_id 列是否已由迁移建立（不在运行期改 schema）
-    await assert_session_user_id_column()
+    # 默认租户（登录按租户编码查，缺行会让首次登录失败）
+    await seed_default_tenant()
 
     # Redis（分布式锁 + Celery Broker）
     from app.infra.redis_lease import get_redis, init_redis

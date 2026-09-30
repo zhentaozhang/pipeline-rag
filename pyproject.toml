@@ -14,7 +14,6 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.30",
     "asyncpg>=0.29.0",
     "aiomysql>=0.2.0",
-    "alembic>=1.13.0",
     # LangGraph Agent & Orchestrator
     # 锁文件实际解析到 langgraph 1.2.x。原约束写 >=0.2.0 会让 `uv sync`
     # 在无 lock 的环境（如某些 CI 缓存失效场景）装到 0.2/0.3 的 API，
@@ -202,11 +201,9 @@ ignore = ["E501", "B008"]
 "app/executors/**" = ["TID251"]
 "app/mcp/**" = ["TID251"]
 "app/safety/**" = ["TID251"]
-"alembic/**" = ["TID251"]
 "tests/**" = ["TID251"]
 # 运维/评估脚本以裸 ORM 查询为准（没有服务层可用），保持原有豁免。
 "scripts/**" = ["TID251"]
-"alembic/env.py" = ["E402"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -251,7 +248,6 @@ source = ["app"]
 # 是"排掉最容易出问题的入湖链路"算出来的。
 omit = [
     "tests/*",
-    "alembic/*",
 ]
 
 [tool.coverage.report]

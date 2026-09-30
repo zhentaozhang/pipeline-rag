@@ -12,7 +12,7 @@ echo "============================================"
 
 # Step 1: Ensure Docker services are running
 echo ""
-echo "[1/3] 检查 Docker 服务..."
+echo "[1/2] 检查 Docker 服务..."
 docker compose up -d mysql postgres redis elasticsearch 2>/dev/null || true
 
 until docker compose exec -T mysql mysqladmin ping -h localhost --silent 2>/dev/null; do
@@ -33,15 +33,9 @@ until docker compose exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; do
 done
 echo "  ✅ Redis ready"
 
-# Step 2: Run Alembic migrations
+# Step 2: Run evaluation CLI
 echo ""
-echo "[2/3] 运行数据库迁移..."
-uv run alembic upgrade head
-echo "  ✅ Migrations complete"
-
-# Step 3: Run evaluation CLI
-echo ""
-echo "[3/3] 启动离线评估..."
+echo "[2/2] 启动离线评估..."
 echo ""
 
 uv run python -m app.evaluation.cli list

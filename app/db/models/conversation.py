@@ -40,7 +40,7 @@ class ConversationSession(Base, TimestampMixin):
     pinned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[int | None] = mapped_column(Integer, default=1, nullable=True)
 
-    # 与 0005_tenant_indexes 迁移保持一致：会话列表按 (租户, 用户, 更新时间倒序) 过滤。
+    # 会话列表按 (租户, 用户, 更新时间倒序) 过滤。
     __table_args__ = (
         Index(
             "ix_conversation_session_tenant_user_updated",
