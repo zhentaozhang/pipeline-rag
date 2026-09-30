@@ -27,7 +27,23 @@ depends_on: str | Sequence[str] | None = None
 _TABLE = "public.user_fact_memory"
 
 
+def _is_postgresql() -> bool:
+    """这条迁移只对 PostgreSQL 有意义。
+
+    alembic/env.py 的 URL 恒为 `settings.mysql.sync_url`，而 user_fact_memory 是
+    pgvector 表、DDL 全是 PG 方言（CREATE EXTENSION / timestamptz / vector）。
+    在 MySQL 上整段执行会在第一条语句就报 1064，把整条迁移链（含 downgrade /
+    autogenerate 断言）一起卡死。非 PG 方言直接跳过，表的创建由启动期的
+    `app/infra/pg.py::_ensure_pg_tables` 负责（幂等）。
+    用 `op.get_context().dialect` 而不是 `op.get_bind()`：离线模式（alembic --sql）
+    下拿不到 bind，但仍然能判方言。
+    """
+    return op.get_context().dialect.name == "postgresql"
+
+
 def upgrade() -> None:
+    if not _is_postgresql():
+        return
     bind = op.get_bind()
     bind.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
     bind.execute(
@@ -79,6 +95,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if not _is_postgresql():
+        return
     bind = op.get_bind()
     bind.execute(sa.text("DROP INDEX IF EXISTS ix_user_fact_valid"))
     bind.execute(
