@@ -201,6 +201,57 @@ async def _ensure_pg_tables() -> None:
             reason="embedding_tenant_doc_index",
         )
 
+        # 用户事实记忆（账本式）：表没有 ORM 模型，读写全在 app/memory/facts.py 的裸
+        # SQL 里，所以和 document_chunk 一样必须在启动期建。alembic 0007 只在 PG 上补
+        # 时态列（MySQL 上整条跳过），干净库的建表以这里为准。
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS public.user_fact_memory (
+                id BIGINT PRIMARY KEY,
+                conversation_id VARCHAR(64) NOT NULL,
+                user_key VARCHAR(64),
+                content TEXT NOT NULL,
+                category VARCHAR(32) NOT NULL DEFAULT 'fact',
+                -- 与 0007 迁移一致：不给维度。事实表走的是少量行的距离扫描，
+                -- 没有 HNSW 索引，钉死维度只会让换 embedding 模型变成一次 DDL 事故。
+                embedding VECTOR NOT NULL,
+                source_exchange_id BIGINT,
+                source TEXT NOT NULL DEFAULT 'model_inferred',
+                valid_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                invalid_at TIMESTAMPTZ,
+                create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                edit_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        # 升级路径：表已存在时补上阶段 2 新增的三列（幂等）。
+        await conn.execute(
+            "ALTER TABLE public.user_fact_memory "
+            "ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'model_inferred'"
+        )
+        await conn.execute(
+            "ALTER TABLE public.user_fact_memory "
+            "ADD COLUMN IF NOT EXISTS valid_at TIMESTAMPTZ NOT NULL DEFAULT now()"
+        )
+        await conn.execute(
+            "ALTER TABLE public.user_fact_memory ADD COLUMN IF NOT EXISTS invalid_at TIMESTAMPTZ"
+        )
+        # 回填：历史行一律视为「自创建以来一直成立」，与 0007 迁移同一口径。
+        await _exec_optional(
+            conn,
+            "UPDATE public.user_fact_memory "
+            "SET valid_at = COALESCE(create_time, now())::timestamptz "
+            "WHERE valid_at > now()",
+            reason="user_fact_valid_at_backfill",
+        )
+        # 检索只在有效行上做向量距离比较；索引覆盖 (conversation_id, invalid_at) 过滤。
+        await _exec_optional(
+            conn,
+            "CREATE INDEX IF NOT EXISTS ix_user_fact_valid "
+            "ON public.user_fact_memory (conversation_id, invalid_at)",
+            reason="user_fact_valid_index",
+        )
+
         # HNSW 向量索引：没有它 embedding <=> $1 退化为全表扫描，属于性能正确性的一部分。
         # 旧表 embedding 列可能为无维度 VECTOR，HNSW 要求固定维度 → 幂等 ALTER。
         if settings.postgres.hnsw_index_enabled:
