@@ -23,7 +23,6 @@ class Tenant(Base, TimestampMixin):
     status: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     config_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    # 与 0004_tenants_and_users 迁移保持一致：唯一约束名 uk_tenant_code。
-    # 不要用 `unique=True`/`index=True`——那会推导出 `ix_tenant_code` 唯一索引，
-    # 与迁移里的命名唯一约束不是同一对象，autogenerate 会持续报差异。
+    # 唯一约束用显式命名：unique=True 推导出的索引名与这里的命名约束不是同一对象，
+    # 重复 ensure 时会建出两套索引。
     __table_args__ = (UniqueConstraint("code", name="uk_tenant_code"),)

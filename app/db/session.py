@@ -1,6 +1,9 @@
 """
 数据库会话管理 — SQLAlchemy 2.0 async
 提供：AsyncEngine、AsyncSessionLocal、依赖注入 get_db()
+
+建表在 init_db() 末尾通过 app.db.schema.ensure_schema() 完成，不走版本化迁移：
+表结构以 ORM 模型为唯一真源，启动期幂等 ensure（已存在的表与索引不动）。
 """
 
 import re as _re
@@ -91,6 +94,11 @@ async def init_db() -> None:
         class_=AsyncSession,
         expire_on_commit=False,
     )
+
+    # 建表：以 ORM 模型为准的一次幂等 ensure（没有版本化迁移链）。
+    from app.db.schema import ensure_schema
+
+    await ensure_schema(_engine)
 
 
 async def close_db() -> None:

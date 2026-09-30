@@ -53,7 +53,7 @@ class Document(Base, TimestampMixin):
     chunks: Mapped[list[DocumentChunk]] = relationship(back_populates="document")
     tasks: Mapped[list[DocumentTask]] = relationship(back_populates="document")
 
-    # 与 0005_tenant_indexes 迁移保持一致：文档列表按租户 + 更新时间倒序。
+    # 文档列表按租户 + 更新时间倒序。
     __table_args__ = (Index("ix_pipeline_rag_document_tenant_updated", "tenant_id", "updated_at"),)
 
 
@@ -120,7 +120,7 @@ class DocumentChunk(Base, TimestampMixin):
 
     document: Mapped[Document] = relationship(back_populates="chunks")
 
-    # 与 0005_tenant_indexes 迁移保持一致：按租户 + 文档取切片。
+    # 按租户 + 文档取切片。
     __table_args__ = (
         Index(
             "ix_pipeline_rag_document_chunk_tenant_document",

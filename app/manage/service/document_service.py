@@ -373,7 +373,7 @@ async def mark_index_build_failed(db: AsyncSession, doc: Document, error: object
     调用方（POST /manage/document/index/build）在置 BUILDING 之后建任务/投递流水线
     任一步抛错都必须回写失败态，否则 UI 永久显示「构建中」且 retry 拒绝该文档。
     错误详情暂存 parse_error_msg：Document 表没有独立的 index_error_msg 列，
-    新增列需要 alembic 迁移（见 B4-1 报告）。
+    新增列需要改 Document 模型并重建表（见 B4-1 报告）。
     """
     doc.index_status = DocumentIndexStatusEnum.BUILD_FAILED.value
     doc.parse_error_msg = f"索引构建任务提交失败：{error}"

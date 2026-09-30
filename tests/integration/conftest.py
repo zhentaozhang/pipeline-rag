@@ -125,7 +125,7 @@ async def redis_client():
 
 @pytest.fixture(scope="session")
 def mysql_tables(integration_env):
-    """测试环境专用建表：绕过历史迁移在全新 MySQL 上的不可重放问题（alembic 已 stamp）"""
+    """测试环境专用建表：直接按 ORM 模型建，与应用启动期 ensure_schema 同一真源"""
     from sqlalchemy import create_engine
 
     from app.config import get_settings
