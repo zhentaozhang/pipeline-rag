@@ -222,6 +222,31 @@ def _isolate_infra_singletons() -> None:
             setattr(module, attr, value)
 
 
+# ── JWT 测试密钥：单测不依赖仓库 .env ───────────────────────────────────────
+# app/api/admin_auth.py::_signing_key() 对空密钥 fail-closed（见 app/config/security.py），
+# 而 JWT_SECRET_KEY 只存在于本地 .env（gitignored）。没有这个 fixture，鉴权用例在
+# 任何干净检出上都会以 AuthException/HMAC key must not be empty 失败 —— 这是
+# "本地绿、CI 红"的经典来源，而不是密钥配置本身有问题。
+# 只 patch 全局 settings 实例的属性：test_settings.py 里直接构造 JWTSettings
+# 的用例（断言默认值为空）不受影响。
+_TEST_JWT_SECRET = "unit-test-secret-key-0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def _test_jwt_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """给全局 settings 注入固定 JWT 密钥/口令，消除对 .env 的隐式依赖。"""
+    try:
+        from app.config import get_settings
+
+        jwt = getattr(get_settings(), "jwt", None)
+    except Exception:  # 配置构造失败时让用例自己报错，不在这里吞掉
+        jwt = None
+    if jwt is not None:
+        monkeypatch.setattr(jwt, "secret_key", _TEST_JWT_SECRET, raising=False)
+        monkeypatch.setattr(jwt, "admin_password", "unit-test-admin-pass", raising=False)
+    yield
+
+
 # ── .env 污染隔离 ───────────────────────────────────────────────────────────
 # `magika`（markitdown 的依赖）在 import 时执行 `dotenv.load_dotenv(find_dotenv())`，
 # 把项目 .env 的全部键写进 os.environ。后果：任何 import 过 markitdown 的用例之后，
