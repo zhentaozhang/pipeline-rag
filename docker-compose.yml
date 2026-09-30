@@ -5,7 +5,7 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
-# 业务镜像统一构建参数（app / migrate / celery-worker / celery-beat 共用）
+# 业务镜像统一构建参数（app / celery-worker / celery-beat 共用）
 # 国内网络可覆盖：UV_DEFAULT_INDEX / APT_MIRROR；
 # 若需经宿主代理构建：BUILD_HTTP_PROXY=http://host.docker.internal:<port>
 x-app-build: &app-build
@@ -162,34 +162,6 @@ services:
       retries: 5
     logging: *default-logging
 
-  # ── DB 迁移（一次性；app/worker 等它成功后再启动）────────────────────────
-  migrate:
-    image: pipeline-rag-app:latest
-    build: *app-build
-    container_name: pipeline-rag-migrate
-    restart: "no"
-    depends_on:
-      mysql:
-        condition: service_healthy
-    env_file: .env
-    environment:
-      MYSQL_HOST: mysql
-    command: >
-      bash -c 'for i in 1 2 3 4 5; do
-        alembic upgrade head && exit 0;
-        echo "migrate attempt $$i failed, retry in 5s"; sleep 5;
-      done; exit 1'
-    healthcheck:
-      disable: true
-    logging: *default-logging
-    # 容器内以非 root（appuser，uid 10001）运行，不需要任何 Linux capability：
-    # 全部丢弃，并禁止 setuid 提权。加在业务镜像的四个服务上（infra 镜像
-    # mysql/postgres/es 的 entrypoint 依赖 CAP_CHOWN/gosu，不能照抄）。
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-
   # ── FastAPI App（Python）─────────────────────────────────────────────────
   app:
     # 已完成多 Worker 并发改造：DB 短事务解耦 + Redis 租约锁 + Redis Pub/Sub 广播取消，安全支持 4 Worker 并行
@@ -199,8 +171,6 @@ services:
     restart: unless-stopped
     command: uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 4 --timeout-graceful-shutdown 60
     depends_on:
-      migrate:
-        condition: service_completed_successfully
       mysql:
         condition: service_healthy
       postgres:
@@ -258,8 +228,6 @@ services:
     container_name: pipeline-rag-celery
     restart: unless-stopped
     depends_on:
-      migrate:
-        condition: service_completed_successfully
       mysql:
         condition: service_healthy
       postgres:
@@ -311,8 +279,6 @@ services:
     container_name: pipeline-rag-celery-beat
     restart: unless-stopped
     depends_on:
-      migrate:
-        condition: service_completed_successfully
       redis:
         condition: service_healthy
     env_file: .env

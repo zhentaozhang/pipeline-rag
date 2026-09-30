@@ -29,7 +29,7 @@ class KnowledgeScope(Base, TimestampMixin):
     sort_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[int] = mapped_column(Integer, default=1, nullable=True)
 
-    # 与 0005_tenant_indexes 迁移保持一致：按租户 + 状态筛知识域。
+    # 按租户 + 状态筛知识域。
     __table_args__ = (Index("ix_knowledge_scope_tenant_status", "tenant_id", "status"),)
 
 
@@ -53,7 +53,7 @@ class KnowledgeTopic(Base, TimestampMixin):
     sort_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[int] = mapped_column(Integer, default=1, nullable=True)
 
-    # 与 0005_tenant_indexes 迁移保持一致：按租户 + 状态筛知识点。
+    # 按租户 + 状态筛知识点。
     __table_args__ = (Index("ix_knowledge_topic_tenant_status", "tenant_id", "status"),)
 
 

@@ -56,9 +56,6 @@ htmlcov/
 # Ruff
 .ruff_cache/
 
-# Alembic
-alembic/versions/__pycache__/
-
 # Docker
 .docker/
 
