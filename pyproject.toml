@@ -2,7 +2,6 @@
 name = "pipeline-rag"
 version = "0.2.0"
 description = "pipeline-rag - 企业级 AI Agent 智能体平台"
-readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     # Web 框架
