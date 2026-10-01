@@ -17,8 +17,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.db.base import Base
 from app.db.models.base import TimestampMixin
-from app.db.session import Base
 
 
 class ConversationSession(Base, TimestampMixin):

@@ -24,7 +24,7 @@ _SCHEMA_LOCK = "pipeline_rag_schema_init"
 async def ensure_schema(engine: AsyncEngine) -> None:
     """建出缺失的表与索引；已存在的结构保持不变。"""
     import app.db.models  # noqa: F401  触发全部模型注册到 Base.metadata
-    from app.db.session import Base
+    from app.db.base import Base
 
     tables = len(Base.metadata.tables)
     async with engine.begin() as conn:

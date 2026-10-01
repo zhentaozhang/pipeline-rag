@@ -129,7 +129,7 @@ def mysql_tables(integration_env):
     from sqlalchemy import create_engine
 
     from app.config import get_settings
-    from app.db.session import Base
+    from app.db.base import Base
 
     s = get_settings()
     engine = create_engine(s.mysql.sync_url)

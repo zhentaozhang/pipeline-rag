@@ -2,6 +2,8 @@
 数据库会话管理 — SQLAlchemy 2.0 async
 提供：AsyncEngine、AsyncSessionLocal、依赖注入 get_db()
 
+ORM 基类 Base 在 app/db/base.py：模型要的是元数据根，不是连接池。
+
 建表在 init_db() 末尾通过 app.db.schema.ensure_schema() 完成，不走版本化迁移：
 表结构以 ORM 模型为唯一真源，启动期幂等 ensure（已存在的表与索引不动）。
 """
@@ -19,7 +21,6 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import DeclarativeBase
 
 from app.config import get_settings
 
@@ -37,12 +38,6 @@ _slow_query_installed = False
 # ── 引擎（全局单例）──────────────────────────────────────────────────────────
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
-
-
-class Base(DeclarativeBase):
-    """所有 ORM 模型的基类"""
-
-    pass
 
 
 async def init_db() -> None:

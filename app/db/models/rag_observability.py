@@ -8,8 +8,8 @@ from decimal import Decimal
 from sqlalchemy import BigInteger, DateTime, Float, Integer, Numeric, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.db.base import Base
 from app.db.models.base import TimestampMixin
-from app.db.session import Base
 
 __all__ = [
     "ChatExchangeFeedback",

@@ -7,8 +7,8 @@ from datetime import datetime
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.db.base import Base
 from app.db.models.base import TimestampMixin
-from app.db.session import Base
 
 
 class Document(Base, TimestampMixin):

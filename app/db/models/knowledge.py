@@ -7,8 +7,8 @@ from decimal import Decimal
 from sqlalchemy import BigInteger, Index, Integer, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.db.base import Base
 from app.db.models.base import TimestampMixin
-from app.db.session import Base
 
 
 class KnowledgeScope(Base, TimestampMixin):
