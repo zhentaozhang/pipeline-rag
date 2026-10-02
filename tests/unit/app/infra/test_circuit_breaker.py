@@ -1,7 +1,11 @@
 import pytest
 
-from app.infra.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitState
-from app.safety.exceptions import CircuitBreakerException
+from app.infra.circuit_breaker import (
+    CircuitBreaker,
+    CircuitBreakerConfig,
+    CircuitBreakerException,
+    CircuitState,
+)
 
 
 @pytest.mark.asyncio

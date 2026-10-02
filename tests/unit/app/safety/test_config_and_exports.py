@@ -1,3 +1,5 @@
+from app.infra.circuit_breaker import CircuitBreakerException as InfraCircuitBreakerException
+from app.infra.circuit_breaker import CircuitState
 from app.safety import (
     ApprovalPolicy,
     InjectionDetector,
@@ -24,7 +26,7 @@ from app.safety import (
     ToolRisk as ExportedToolRisk,
 )
 from app.safety.config import CircuitBreakerSettings, SafetySettings, get_safety_settings
-from app.safety.enums import CircuitState, SafetyMode, ToolRisk
+from app.safety.enums import SafetyMode, ToolRisk
 from app.safety.exceptions import CircuitBreakerException
 
 
@@ -109,8 +111,10 @@ class TestSafetyPackageExports:
             assert callable(name) or isinstance(name, type)
         assert ExportedSafetyMode is SafetyMode
         assert ExportedToolRisk is ToolRisk
+        # 熔断器状态与异常的真身在 infra：safety 只做兼容 re-export
         assert ExportedCircuitState is CircuitState
         assert ExportedBreakerException is CircuitBreakerException
+        assert CircuitBreakerException is InfraCircuitBreakerException
 
     def test_set_safety_mode_is_callable(self):
         assert callable(set_safety_mode)

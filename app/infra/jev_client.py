@@ -14,13 +14,16 @@ import httpx
 import structlog
 
 from app.config import get_settings
-from app.infra.circuit_breaker import CircuitBreakerConfig, CircuitBreakerRegistry
+from app.infra.circuit_breaker import (
+    CircuitBreakerConfig,
+    CircuitBreakerException,
+    CircuitBreakerRegistry,
+)
 from app.infra.metrics import (
     JEV_CALL_LATENCY_SECONDS,
     JEV_CALL_TOTAL,
     JEV_QUESTIONS_TOTAL,
 )
-from app.safety.exceptions import CircuitBreakerException
 
 logger = structlog.get_logger(__name__)
 

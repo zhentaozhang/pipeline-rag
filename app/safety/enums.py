@@ -1,5 +1,6 @@
-"""
-安全检测层枚举
+"""安全检测层枚举（SafetyMode / ToolRisk）。
+
+熔断器状态 CircuitState 不在这里：它属于 app/infra/circuit_breaker.py。
 """
 
 from __future__ import annotations
@@ -34,11 +35,3 @@ class ToolRisk(StrEnum):
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
-
-
-class CircuitState(StrEnum):
-    """熔断器状态"""
-
-    CLOSED = "closed"
-    OPEN = "open"
-    HALF_OPEN = "half_open"

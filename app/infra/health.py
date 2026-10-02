@@ -177,8 +177,7 @@ async def _probe_embedding() -> dict[str, Any]:
 
 
 def _collect_circuit_breakers() -> list[dict[str, Any]]:
-    from app.infra.circuit_breaker import CircuitBreakerRegistry
-    from app.safety.enums import CircuitState
+    from app.infra.circuit_breaker import CircuitBreakerRegistry, CircuitState
 
     return [
         {

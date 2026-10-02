@@ -4,13 +4,10 @@ Safety Layer — 安全检测层
 L1 输入安全 → L2 工具准入 → L3 输出安全 → L4 熔断器
 """
 
+from app.infra.circuit_breaker import CircuitBreakerException, CircuitState
 from app.safety.enums import (
-    CircuitState,
     SafetyMode,
     ToolRisk,
-)
-from app.safety.exceptions import (
-    CircuitBreakerException,
 )
 from app.safety.input import (
     InjectionDetector,

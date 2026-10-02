@@ -13,10 +13,12 @@ import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
 import structlog
 
+from app.common.exceptions import PipelineRAGBaseException
 from app.infra.metrics import (
     CIRCUIT_CALL_TOTAL,
     CIRCUIT_CLOSED_TOTAL,
@@ -25,9 +27,28 @@ from app.infra.metrics import (
     CIRCUIT_STATE,
     _state_value,
 )
-from app.safety.enums import CircuitState
 
 logger = structlog.get_logger(__name__)
+
+__all__ = [
+    "CircuitBreaker",
+    "CircuitBreakerConfig",
+    "CircuitBreakerException",
+    "CircuitBreakerRegistry",
+    "CircuitState",
+]
+
+
+class CircuitState(StrEnum):
+    """熔断器状态（与熔断器同模块：状态机属于 infra 原语，不属于安全检测层）"""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+
+class CircuitBreakerException(PipelineRAGBaseException):
+    """熔断器异常——服务暂时不可用"""
 
 
 @dataclass
@@ -100,8 +121,6 @@ class CircuitBreaker:
         if not allowed:
             CIRCUIT_CALL_TOTAL.labels(service=self.name, result="rejected").inc()
             msg = f"{self.name} service is unavailable (circuit open)"
-            from app.safety.exceptions import CircuitBreakerException
-
             raise CircuitBreakerException(50301, msg)
         self._start_time = time.monotonic()
         return self
@@ -127,8 +146,6 @@ class CircuitBreaker:
                 )
                 return res
             msg = f"{self.name} service is unavailable (circuit open)"
-            from app.safety.exceptions import CircuitBreakerException
-
             raise CircuitBreakerException(50301, msg)
 
         start = time.monotonic()

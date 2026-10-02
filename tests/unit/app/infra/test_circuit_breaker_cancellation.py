@@ -15,9 +15,12 @@ import time
 import pytest
 from prometheus_client import REGISTRY
 
-from app.infra.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
-from app.safety.enums import CircuitState
-from app.safety.exceptions import CircuitBreakerException
+from app.infra.circuit_breaker import (
+    CircuitBreaker,
+    CircuitBreakerConfig,
+    CircuitBreakerException,
+    CircuitState,
+)
 
 
 def _sample(name, labels=None):
