@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import structlog
 
-from app.chat.history import MemoryContext
 from app.common.text import clip_head, clip_tail, join_non_blank, safe_text
 from app.config import get_settings
 from app.contracts import AnswerHistoryContext, HistoryPlanningContext
+from app.contracts.history import MemoryContext
 from app.orchestrator.query_rewriter import ChatQueryRewriteService
 
 logger = structlog.get_logger(__name__)

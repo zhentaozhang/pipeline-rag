@@ -4,10 +4,10 @@ from decimal import Decimal
 import pytest
 
 import app.orchestrator.orchestrator as orchestrator_module
-from app.chat.history import MemoryContext
 from app.common.background import drain_background
 from app.common.enums import ChatQueryMode
 from app.contracts import DocumentNavigationDecision
+from app.contracts.history import MemoryContext
 from app.orchestrator.guardrails import GuardrailVerdict
 from app.orchestrator.models import DocumentRouteCandidate, KnowledgeRouteDecision
 

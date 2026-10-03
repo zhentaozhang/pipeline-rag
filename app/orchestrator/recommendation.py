@@ -4,9 +4,9 @@ import asyncio
 
 import structlog
 
-from app.chat.history import MemoryContext
 from app.common.llm_client import get_chat_client, llm_breaker
 from app.config import get_settings
+from app.contracts.history import MemoryContext
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()

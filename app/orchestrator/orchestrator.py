@@ -7,12 +7,12 @@ from dataclasses import dataclass, field
 
 import structlog
 
-from app.chat.history import MemoryContext
 from app.common.enums import ChatQueryMode
-from app.common.pipeline import ParallelGroup, Pipeline, PipelineStage
 from app.contracts import ExecutionPlan
+from app.contracts.history import MemoryContext
 from app.orchestrator.context import PrepareContext
 from app.orchestrator.intent_detector import normalize_chat_mode_or_default
+from app.orchestrator.pipeline import ParallelGroup, Pipeline, PipelineStage
 from app.orchestrator.stages import (
     FinalPlanBuildingStage,
     GuardrailStage,

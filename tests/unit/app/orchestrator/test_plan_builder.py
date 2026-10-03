@@ -1,8 +1,8 @@
 import types
 from decimal import Decimal
 
-from app.chat.history import MemoryContext
 from app.common.enums import ChatQueryMode, ExecutionMode
+from app.contracts.history import MemoryContext
 from app.orchestrator.context import PrepareContext
 from app.orchestrator.models import DocumentRouteCandidate, KnowledgeRouteDecision
 from app.orchestrator.plan_builder import PlanBuilder

@@ -11,9 +11,9 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from app.chat.history import MemoryContext
 from app.common.enums import ChatQueryMode, ExecutionMode
 from app.contracts import AnswerHistoryContext, DocumentNavigationDecision, HistoryPlanningContext
+from app.contracts.history import MemoryContext
 
 
 @dataclass

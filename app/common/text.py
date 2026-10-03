@@ -11,6 +11,8 @@ import re
 __all__ = [
     "clip_head",
     "clip_tail",
+    "clip_with_ellipsis",
+    "clip_tail_with_ellipsis",
     "first_non_blank",
     "join_non_blank",
     "normalize_comparable_title",
@@ -168,3 +170,25 @@ def clip_tail(text: str | None, max_chars: int) -> str:
         return ""
     start = max(0, len(normalized) - (max_chars - 1))
     return "…" + normalized[start:]
+
+
+def clip_with_ellipsis(text: str | None, max_chars: int) -> str:
+    """截断语义与 `clip_head` 相同，但预算装不下任何字符时仍保留省略号。
+
+    对象是「要展示给模型的对话文本」：省略号本身就是信息。`clip_head` 为严格
+    不超预算在 `max_chars <= 1` 时返回空串，渲染侧补一个省略号即可，
+    不必为这条差异给公共原语加开关。
+    """
+    clipped = clip_head(text, max_chars)
+    if clipped:
+        return clipped
+    return "…" if safe_text(text) else ""
+
+
+def clip_tail_with_ellipsis(text: str | None, max_chars: int) -> str:
+    """保留结尾的截断，省略号语义同 `clip_with_ellipsis`。"""
+    clipped = clip_tail(text, max_chars)
+    if clipped:
+        return clipped
+    return "…" if safe_text(text) else ""
+

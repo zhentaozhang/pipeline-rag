@@ -42,6 +42,11 @@ from app.contracts.execution import (
     PromptAssemblyResult,
     WorkerResult,
 )
+from app.contracts.history import (
+    ConversationSummaryPayload,
+    HistoryTurn,
+    MemoryContext,
+)
 from app.contracts.navigation import (
     DocumentNavigationDecision,
     ItemAnchor,
@@ -66,12 +71,15 @@ __all__ = [
     "ConversationSessionListVo",
     "ConversationSessionVO",
     "ConversationStopVo",
+    "ConversationSummaryPayload",
     "DocumentNavigationDecision",
     "DocumentUploadVo",
     "Evidence",
     "ExecutionPlan",
     "HistoryPlanningContext",
+    "HistoryTurn",
     "ItemAnchor",
+    "MemoryContext",
     "PromptAssemblyResult",
     "SearchReference",
     "SessionDetailVO",

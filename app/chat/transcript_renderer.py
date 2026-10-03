@@ -4,8 +4,12 @@ TranscriptRenderer — 对话历史文本格式化工具
 
 import structlog
 
-from app.common.text import clip_head, clip_tail, safe_text
+from app.common.text import (
+    clip_tail_with_ellipsis,
+    clip_with_ellipsis,
+)
 from app.config import get_settings
+from app.contracts.history import HistoryTurn
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
@@ -20,34 +24,17 @@ _ANSWER_CONCLUSION_LENGTH = 120
 MAX_QUESTION_LENGTH = _MAX_QUESTION_LENGTH
 MAX_ANSWER_LENGTH = _MAX_ANSWER_LENGTH
 
+# 渲染侧截断 = 文本原语 + 「预算装不下时仍留省略号」这一条差异；
+# 两个别名保留在此，历史调用点（compaction）按旧名引用。
+clip_text = clip_with_ellipsis
+clip_recent_transcript = clip_tail_with_ellipsis
 
-def clip_text(text: str, max_chars: int) -> str:
-    """渲染侧截断：与 `clip_head` 同语义，但预算装不下内容时仍保留省略号。
-
-    渲染的对象是要展示给模型的对话文本，"这里有省略"本身就是信息；`clip_head`
-    为严格不超预算在 `max_chars <= 1` 时返回空串，这里补一个省略号把这条差异
-    收在一个函数里，而不是给公共原语加开关。
-    """
-    clipped = clip_head(text, max_chars)
-    if clipped:
-        return clipped
-    return "…" if safe_text(text) else ""
-
-
-def clip_recent_transcript(text: str, max_chars: int) -> str:
-    """保留对话结尾的截断，省略号语义同 `clip_text`。"""
-    clipped = clip_tail(text, max_chars)
-    if clipped:
-        return clipped
-    return "…" if safe_text(text) else ""
-
-
-class HistoryTurn:
-    __slots__ = ("question", "answer")
-
-    def __init__(self, question: str, answer: str) -> None:
-        self.question = question
-        self.answer = answer
+__all__ = [
+    "HistoryTurn",
+    "TranscriptRenderer",
+    "clip_recent_transcript",
+    "clip_text",
+]
 
 
 class TranscriptRenderer:

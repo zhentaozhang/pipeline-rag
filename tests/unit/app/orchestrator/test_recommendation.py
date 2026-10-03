@@ -4,7 +4,7 @@ import types
 import pytest
 
 import app.orchestrator.recommendation as recommendation_module
-from app.chat.history import MemoryContext
+from app.contracts.history import MemoryContext
 from app.orchestrator.recommendation import RecommendationService
 from tests.fakes import FakeLLMClient
 

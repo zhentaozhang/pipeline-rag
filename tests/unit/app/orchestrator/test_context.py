@@ -1,5 +1,5 @@
-from app.chat.history import MemoryContext
 from app.common.enums import ChatQueryMode
+from app.contracts.history import MemoryContext
 from app.orchestrator.context import PrepareContext
 
 
