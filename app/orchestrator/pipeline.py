@@ -1,6 +1,11 @@
 """Pipeline 模式基础设施：Pipeline[C, R] 泛型管道。
 
-顺序执行 Stage，支持 TERMINATE 短路、SKIP 跳过与 .when() 条件执行。"""
+顺序执行 Stage，支持 TERMINATE 短路、SKIP 跳过与 .when() 条件执行。
+
+曾放在 app/common/：那时它是「跨包复用的基础设施」，但实际 10 个 import 全部来自
+orchestrator（9 个 stage + 主编排器），common 只挂了个名字。按就近放置原则搬到唯一
+消费方旁边；附带收益是 common → observability 的唯一一条边随之消失。
+"""
 
 import asyncio
 import time

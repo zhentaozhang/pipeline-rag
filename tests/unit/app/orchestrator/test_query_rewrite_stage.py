@@ -1,9 +1,9 @@
 """QueryRewriteStage 信号测试：无需改写时返回 SKIP，需要改写时返回 CONTINUE。"""
 
-from app.chat.history import MemoryContext
 from app.common.enums import ChatQueryMode
-from app.common.pipeline import StageSignal
+from app.contracts.history import MemoryContext
 from app.orchestrator.context import PrepareContext
+from app.orchestrator.pipeline import StageSignal
 from app.orchestrator.query_rewriter import ChatQueryRewriteService, RewriteResult
 from app.orchestrator.stages.query_rewrite import QueryRewriteStage
 

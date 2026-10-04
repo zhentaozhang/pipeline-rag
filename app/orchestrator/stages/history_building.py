@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import structlog
 
-from app.common.pipeline import Stage, StageResult, StageSignal
 from app.contracts import ExecutionPlan
 from app.orchestrator.context import PrepareContext
 from app.orchestrator.history_builder import HistoryBuilder
+from app.orchestrator.pipeline import Stage, StageResult, StageSignal
 
 logger = structlog.get_logger(__name__)
 

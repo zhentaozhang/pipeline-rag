@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from app.common.pipeline import (
+from app.orchestrator.pipeline import (
     ParallelGroup,
     Pipeline,
     PipelineError,

@@ -1,6 +1,6 @@
 import pytest
 
-from app.common.pipeline import (
+from app.orchestrator.pipeline import (
     Pipeline,
     PipelineError,
     PipelineStage,
@@ -132,8 +132,8 @@ class TestPipeline:
 
     async def test_fast_stage_is_observed_in_histogram(self, monkeypatch):
         """所有阶段都进 Histogram；50ms 门槛只用于慢阶段日志，不用于埋点。"""
-        import app.common.pipeline as pipeline_module
         import app.observability.metric_defs as metric_defs
+        import app.orchestrator.pipeline as pipeline_module
 
         class FakeHistogram:
             def __init__(self):
@@ -167,8 +167,8 @@ class TestPipeline:
         assert histogram.observations == pytest.approx([0.001])
 
     async def test_failed_stage_is_observed_with_error_status(self, monkeypatch):
-        import app.common.pipeline as pipeline_module
         import app.observability.metric_defs as metric_defs
+        import app.orchestrator.pipeline as pipeline_module
 
         class FakeHistogram:
             def __init__(self):

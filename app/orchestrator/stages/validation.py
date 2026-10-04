@@ -8,10 +8,10 @@ from __future__ import annotations
 import structlog
 
 from app.common.enums import ChatQueryMode
-from app.common.pipeline import Stage, StageResult, StageSignal
 from app.config import get_settings
 from app.contracts import ExecutionPlan
 from app.orchestrator.context import PrepareContext
+from app.orchestrator.pipeline import Stage, StageResult, StageSignal
 from app.orchestrator.plan_builder import PlanBuilder
 
 logger = structlog.get_logger(__name__)

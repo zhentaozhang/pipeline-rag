@@ -10,12 +10,12 @@ import structlog
 
 from app.common.background import spawn_background
 from app.common.enums import ChatQueryMode
-from app.common.pipeline import Stage, StageResult, StageSignal
 from app.common.utils import safe_int
 from app.config import get_settings
 from app.contracts import ExecutionPlan
 from app.orchestrator.context import PrepareContext
 from app.orchestrator.fallback_router import FallbackRouter
+from app.orchestrator.pipeline import Stage, StageResult, StageSignal
 from app.orchestrator.plan_builder import PlanBuilder
 from app.orchestrator.route_service import KnowledgeRouteService
 
