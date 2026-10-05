@@ -56,8 +56,8 @@ def _install_mocks(monkeypatch):
     def fake_update_card(message_id, content):
         calls["updates"].append((message_id, content))
 
-    monkeypatch.setattr("app.chat.channels.feishu_client.send_card", fake_send_card)
-    monkeypatch.setattr("app.chat.channels.feishu_client.update_card", fake_update_card)
+    monkeypatch.setattr("app.chat.feishu.feishu_client.send_card", fake_send_card)
+    monkeypatch.setattr("app.chat.feishu.feishu_client.update_card", fake_update_card)
     return calls
 
 
@@ -66,7 +66,7 @@ def _ensure_feishu_table():
     from sqlalchemy import create_engine
 
     from app.config import get_settings
-    from app.db.session import Base
+    from app.db.base import Base
 
     engine = create_engine(get_settings().mysql.sync_url)
     Base.metadata.create_all(engine)
@@ -78,7 +78,7 @@ async def test_feishu_full_flow_with_conversation_binding(integration_env, monke
     from sqlalchemy import select
 
     import app.db.session as _dbs
-    from app.chat.channels.feishu_event_handler import _answer_question
+    from app.chat.feishu.feishu_event_handler import _answer_question
     from app.db.models.conversation import ConversationSession, FeishuBinding
     from app.db.session import close_db, init_db
     from app.infra.redis_lease import close_redis, init_redis
@@ -143,7 +143,7 @@ async def test_conversation_binding_reuse(integration_env):
     """同一 (chat_id, open_id) 复用同一 conversation_id"""
 
     import app.db.session as _dbs
-    from app.chat.channels.feishu_event_handler import resolve_conversation_id
+    from app.chat.feishu.feishu_event_handler import resolve_conversation_id
     from app.db.models.conversation import FeishuBinding
     from app.db.session import close_db, init_db
 

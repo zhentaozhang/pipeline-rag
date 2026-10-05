@@ -126,8 +126,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 飞书机器人渠道（P3-4）：长连接事件订阅
     feishu_gateway = None
     if settings.feishu.enabled:
-        from app.chat.channels.feishu_client import get_gateway
-        from app.chat.channels.feishu_event_handler import handle_message_event
+        from app.chat.feishu.feishu_client import get_gateway
+        from app.chat.feishu.feishu_event_handler import handle_message_event
 
         feishu_gateway = get_gateway()
         feishu_gateway.set_handler(handle_message_event)

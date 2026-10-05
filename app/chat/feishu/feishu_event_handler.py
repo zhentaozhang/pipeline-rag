@@ -100,7 +100,7 @@ async def handle_message_event(data: Any) -> None:
 
 async def _answer_question(chat_id: str, open_id: str, question: str) -> None:
     """会话映射 + 复用 BusinessChatService.stream + 卡片流式回复"""
-    from app.chat.channels.feishu_client import send_card, update_card
+    from app.chat.feishu.feishu_client import send_card, update_card
     from app.chat.service import BusinessChatService
     from app.db.session import get_session_factory
 
@@ -193,7 +193,7 @@ def _parse_sse(raw: str) -> dict[str, Any] | None:
 
 async def _reply_text_only(chat_id: str, text: str) -> None:
     """简单文本回复（不支持的类型/空消息提示）"""
-    from app.chat.channels.feishu_client import send_card
+    from app.chat.feishu.feishu_client import send_card
 
     try:
         send_card(chat_id, text)
