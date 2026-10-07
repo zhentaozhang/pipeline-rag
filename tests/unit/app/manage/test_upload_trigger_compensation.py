@@ -50,7 +50,7 @@ async def _fake_save_log(*args: Any, **kwargs: Any) -> None:
 def _patch_upload_deps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(document_service.KnowledgeRepository, "get_scope_by_code", _fake_scope)
     monkeypatch.setattr(document_service, "upload_original_file", _fake_upload)
-    monkeypatch.setattr("app.manage.service.document_async_service.save_log", _fake_save_log)
+    monkeypatch.setattr("app.document.services.document_async_service.save_log", _fake_save_log)
 
 
 async def test_upload_marks_document_failed_when_trigger_fails(

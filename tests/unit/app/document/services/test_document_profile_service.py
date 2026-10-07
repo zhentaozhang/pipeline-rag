@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from app.db.models.document import Document, DocumentProfile
-from app.manage.service import document_profile_service as svc
+from app.document.services import document_profile_service as svc
 from tests.fakes import FakeResult, FakeSession
 
 

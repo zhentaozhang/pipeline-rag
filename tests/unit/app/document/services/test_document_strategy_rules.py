@@ -1,10 +1,10 @@
-"""切块策略推荐规则（app.manage.service.document_strategy_rules）：纯函数，不落库。
+"""切块策略推荐规则（app.document.services.document_strategy_rules）：纯函数，不落库。
 
 这里锁定的是"规则口径"而不是实现细节：父块只二选一、子块永远有 recursive 兜底、
 LLM 步骤受开关约束。任何一条变了都应该先改这里的断言。
 """
 
-from app.manage.service import document_strategy_rules as rules
+from app.document.services import document_strategy_rules as rules
 
 
 class TestParentPipeline:

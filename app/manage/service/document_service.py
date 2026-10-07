@@ -30,9 +30,9 @@ from app.common.timeutil import utc_now_naive
 from app.common.utils import safe_int
 from app.db.repositories.document_repository import STALE_TASK_HOURS, DocumentRepository
 from app.db.repositories.knowledge_repository import KnowledgeRepository
+from app.document.services.storage_service import delete_objects, upload_original_file
 from app.document.tasks import trigger_document_pipeline
 from app.infra.id_generator import next_id, next_id_int, next_id_str
-from app.manage.service.storage_service import delete_objects, upload_original_file
 
 if TYPE_CHECKING:
     from app.db.models.document import Document
@@ -167,7 +167,7 @@ async def upload_document(
     db.add(task)
     await db.flush()
 
-    from app.manage.service.document_async_service import save_log
+    from app.document.services.document_async_service import save_log
 
     await save_log(
         db,
@@ -260,7 +260,7 @@ async def delete_document(db: AsyncSession, doc_id: str, tenant_id: str | None =
         logger.warning("failed to delete navigation index", doc_id=doc_id, error=str(e))
 
     # 6. Delete ES knowledge route index
-    from app.infra.es_services import ElasticsearchKnowledgeRouteIndexService
+    from app.orchestrator.route_es_repository import ElasticsearchKnowledgeRouteIndexService
 
     try:
         await ElasticsearchKnowledgeRouteIndexService().delete_document_route(doc_id)
@@ -298,7 +298,7 @@ async def create_index_task(
     """创建索引构建任务记录，返回 task_id"""
     from app.common.enums import DocumentTaskStatusEnum, DocumentTaskTypeEnum
     from app.db.models.document import PipelineRAGDocumentTask as SuperTask
-    from app.manage.service.document_async_service import submit_pipeline
+    from app.document.services.document_async_service import submit_pipeline
 
     task_id_val = next_id()
     task_record = SuperTask(

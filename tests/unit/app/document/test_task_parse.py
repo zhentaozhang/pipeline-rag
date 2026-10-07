@@ -125,7 +125,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         lambda key, local, ctype="application/octet-stream": _record_upload(rec, key, ctype),
     )
 
-    import app.manage.service.document_structure_node_service as node_mod
+    import app.document.services.document_structure_node_service as node_mod
 
     monkeypatch.setattr(
         node_mod,
@@ -134,8 +134,8 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     )
 
     # 策略推荐 / 自动确认：失败不影响主流程，但成功路径要能被断言
-    import app.manage.service.document_async_service as async_mod
-    import app.manage.service.document_strategy_service as strategy_mod
+    import app.document.services.document_async_service as async_mod
+    import app.document.services.document_strategy_service as strategy_mod
 
     monkeypatch.setattr(
         strategy_mod, "recommend_strategy", lambda *a, **k: _record_strategy(rec, "recommend")
@@ -299,7 +299,7 @@ class TestStrategyRecommendation:
         local.write_text("x", encoding="utf-8")
         _fake_parser(monkeypatch, _ParseResult())
 
-        import app.manage.service.document_strategy_service as strategy_mod
+        import app.document.services.document_strategy_service as strategy_mod
 
         def _boom(*a, **k):
             raise RuntimeError("recommend failed")

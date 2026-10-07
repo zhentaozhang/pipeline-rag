@@ -28,8 +28,8 @@ def task_generate_profile(self, index_result: dict, doc_id: str) -> dict:
     _record_task(doc_id, "profile", self.request.id, DocumentTaskStatusEnum.RUNNING.value)
 
     async def _do_generate() -> dict[str, Any]:
+        from app.document.services.document_profile_service import generate_profile
         from app.infra.pg import init_pg
-        from app.manage.service.document_profile_service import generate_profile
 
         await init_pg()
         try:

@@ -339,7 +339,7 @@ def _resolve_by_section_code(original_question: str, rewritten_question: str) ->
 async def _resolve_by_navigation_index(doc_id: str, query: str) -> dict | None:
     """通过 ES 导航索引搜索章节。"""
     try:
-        from app.infra.es_services import ElasticsearchDocumentNavigationIndexService
+        from app.document.navigation_indexer import ElasticsearchDocumentNavigationIndexService
 
         es_service = ElasticsearchDocumentNavigationIndexService()
         hits = await es_service.search_sections(

@@ -16,8 +16,8 @@ import structlog
 
 from app.common.llm_client import get_chat_client, llm_breaker
 from app.config import get_settings
+from app.infra.circuit_breaker import CircuitBreakerException
 from app.safety.enums import SafetyMode
-from app.safety.exceptions import CircuitBreakerException
 from app.safety.input import SafetyInputFilter
 from app.safety.input import set_safety_mode as _set_safety_mode
 

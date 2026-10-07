@@ -22,6 +22,7 @@ from app.document.chunker.semantic import SemanticChunker
 from app.document.chunker.utils import truncate_text_to_tokens
 from app.document.connectors.local_connector import LocalDirectoryConnector
 from app.document.parser import DocumentParser
+from app.document.services.document_strategy_service import build_chunks
 from app.document.structure.models import DocumentStructureNodeCandidate
 from app.document.vectorizer import VectorizerService
 from app.infra.embedding import (
@@ -31,7 +32,6 @@ from app.infra.embedding import (
     get_embedding_provider,
     reset_embedding_provider,
 )
-from app.manage.service.document_strategy_service import build_chunks
 
 # ==============================================================================
 # Stage 1 Tests: 4 Fatal Flaws Fixed
@@ -85,7 +85,7 @@ async def test_cleanup_orphan_documents_protects_indexed_and_recent():
 @pytest.mark.asyncio
 async def test_save_nodes_idempotency():
     """验证 save_nodes 在插入前先行清理旧结构节点"""
-    from app.manage.service.document_structure_node_service import save_nodes
+    from app.document.services.document_structure_node_service import save_nodes
 
     mock_db = AsyncMock()
     mock_db.add_all = MagicMock()
@@ -114,7 +114,7 @@ async def test_save_nodes_idempotency():
     )
 
     with patch(
-        "app.manage.service.document_structure_node_service.get_neo4j",
+        "app.document.services.document_structure_node_service.get_neo4j",
         return_value=MagicMock(enabled=False),
     ):
         await save_nodes(mock_db, "DOC42", "task-1", [candidate])
@@ -796,8 +796,8 @@ async def test_local_directory_connector_full_audit_and_task(tmp_path):
 
     with (
         patch("app.db.session.get_session_factory", return_value=mock_factory),
-        patch("app.manage.service.storage_service.upload_original_file") as mock_upload,
-        patch("app.manage.service.document_async_service.save_log") as mock_save_log,
+        patch("app.document.services.storage_service.upload_original_file") as mock_upload,
+        patch("app.document.services.document_async_service.save_log") as mock_save_log,
         patch("app.document.tasks.trigger_document_pipeline") as mock_trigger,
     ):
         mock_upload.return_value = MagicMock(
@@ -1106,7 +1106,7 @@ async def test_s3_connector_persists_to_minio_and_creates_db():
         patch.object(S3Connector, "list_files", new_callable=AsyncMock, return_value=mock_files),
         patch.object(S3Connector, "fetch_to_local", new_callable=AsyncMock) as mock_fetch,
         patch(
-            "app.manage.service.storage_service.upload_original_file",
+            "app.document.services.storage_service.upload_original_file",
             new_callable=AsyncMock,
             return_value=stored_res,
         ) as mock_upload,

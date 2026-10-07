@@ -20,7 +20,6 @@ from app.document.navigation_indexer import (
     require_internal_document_id,
 )
 from app.document.tasks.reconcile import _compute_orphans
-from app.infra import es_services
 
 DOC_UUID = "0192f0c8-7f0a-7d3b-9f39-5a1f0d5c1e77"
 INTERNAL_ID = 20260101
@@ -160,13 +159,13 @@ async def test_navigation_delete_doc_skips_when_unresolvable(
 async def test_es_service_search_sections_uses_internal_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """app/infra/es_services.py 读取侧不得再 int(uuid)（uuid → ValueError 被吞）"""
+    """读侧不得再 int(uuid)（uuid → ValueError 被吞）"""
     monkeypatch.setattr(nav, "fetch_internal_document_id", _resolve_to_internal)
     fake_es = _FakeES()
-    monkeypatch.setattr(es_services, "get_es", lambda: fake_es)
-    monkeypatch.setattr(es_services, "get_es_breaker", _noop_breaker)
+    monkeypatch.setattr("app.infra.es.get_es", lambda: fake_es)
+    monkeypatch.setattr("app.infra.es.get_es_breaker", _noop_breaker)
 
-    hits = await es_services.ElasticsearchDocumentNavigationIndexService().search_sections(
+    hits = await nav.ElasticsearchDocumentNavigationIndexService().search_sections(
         DOC_UUID, ["第一章"]
     )
 
@@ -180,10 +179,10 @@ async def test_es_service_delete_document_uses_internal_id(
 ) -> None:
     monkeypatch.setattr(nav, "fetch_internal_document_id", _resolve_to_internal)
     fake_es = _FakeES()
-    monkeypatch.setattr(es_services, "get_es", lambda: fake_es)
-    monkeypatch.setattr(es_services, "get_es_breaker", _noop_breaker)
+    monkeypatch.setattr("app.infra.es.get_es", lambda: fake_es)
+    monkeypatch.setattr("app.infra.es.get_es_breaker", _noop_breaker)
 
-    await es_services.ElasticsearchDocumentNavigationIndexService().delete_document(DOC_UUID)
+    await nav.ElasticsearchDocumentNavigationIndexService().delete_document(DOC_UUID)
 
     assert fake_es.delete_calls[0]["body"]["query"]["bool"]["filter"][0] == {
         "term": {"documentId": INTERNAL_ID}

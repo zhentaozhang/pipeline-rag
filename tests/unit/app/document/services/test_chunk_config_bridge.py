@@ -70,7 +70,7 @@ def test_llm_chunking_follows_chunk_llm_enabled(monkeypatch) -> None:
 
 
 def test_strategy_service_no_longer_hardcodes_chunk_sizes() -> None:
-    from app.manage.service import document_strategy_service as svc
+    from app.document.services import document_strategy_service as svc
 
     src = inspect.getsource(svc)
     assert "chunk_config_from_settings" in src
@@ -85,7 +85,7 @@ def test_llm_recommendation_respects_switch(monkeypatch) -> None:
     该开关零读取——最贵的 LLM 切块无法被关掉。
     """
     from app.config import get_settings
-    from app.manage.service.document_strategy_service import should_recommend_llm
+    from app.document.services.document_strategy_service import should_recommend_llm
 
     chunk_cfg = get_settings().chunk
     monkeypatch.setattr(chunk_cfg, "recommend_llm_when_low_quality", False, raising=False)
@@ -97,7 +97,7 @@ def test_llm_recommendation_respects_switch(monkeypatch) -> None:
 
 def test_llm_recommendation_thresholds_unchanged() -> None:
     """开关打开时行为必须与接线前完全一致（质量等级 1 且 >=500 字）"""
-    from app.manage.service.document_strategy_service import should_recommend_llm
+    from app.document.services.document_strategy_service import should_recommend_llm
 
     assert should_recommend_llm(1, 500) is True
     assert should_recommend_llm(1, 499) is False

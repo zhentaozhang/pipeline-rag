@@ -14,7 +14,6 @@ import contextlib
 import structlog
 from celery.signals import worker_process_init
 
-from app.celery_app import _ensure_worker_loop, run_async
 from app.common.enums import (
     DocumentLogLevelEnum,
     DocumentOperatorTypeEnum,
@@ -24,6 +23,7 @@ from app.common.enums import (
     DocumentTaskStageEnum,
     DocumentTaskStatusEnum,
 )
+from app.infra.worker_loop import ensure_worker_loop, run_async
 
 logger = structlog.get_logger(__name__)
 
@@ -44,7 +44,7 @@ def _on_worker_process_init(**kwargs) -> None:
     from app.infra.pg import async_session_maker as pg_factory
     from app.infra.pg import init_pg
 
-    _ensure_worker_loop()
+    ensure_worker_loop()
     if get_session_factory() is None:
         run_async(init_db())
     if pg_factory is None:
@@ -83,7 +83,7 @@ def _save_log(
         from sqlalchemy import select
 
         from app.db.models.document import Document as DocModel
-        from app.manage.service.document_async_service import save_log
+        from app.document.services.document_async_service import save_log
 
         async with _get_mysql_session() as db:
             # doc_id 是外部字符串 ID，需要解析为内部整数 document_id
@@ -119,7 +119,7 @@ def _get_mysql_session():
 
 def _record_task(doc_id: str, stage: str, task_id: str, status: int = 1) -> None:
     async def _do():
-        from app.manage.service.document_async_service import record_task
+        from app.document.services.document_async_service import record_task
 
         async with _get_mysql_session() as db:
             await record_task(db, doc_id, stage, task_id, status)
@@ -154,7 +154,7 @@ def _task_failed(task_self, doc_id: str, stage: int, fail_message: str, exc: Exc
 
 def _update_task_status(task_id: str, status: int, error_msg: str | None = None) -> None:
     async def _do():
-        from app.manage.service.document_async_service import update_status
+        from app.document.services.document_async_service import update_status
 
         async with _get_mysql_session() as db:
             await update_status(db, task_id, status, error_msg)

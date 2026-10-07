@@ -233,3 +233,93 @@ class NavigationIndexer:
                 exc_info=True,
             )
             return []
+
+class ElasticsearchDocumentNavigationIndexService:
+    """导航索引的读/删服务（原 app/infra/es_services.py）。
+
+    消费方只有 orchestrator/navigation_analyzer（按章节名找锚点）。放在 infra 时
+    它必须懒导入 app.document.* 来解析内部 documentId —— 那是用技巧掩盖错位：
+    领域服务不该住在基础设施层。
+    """
+
+    async def delete_document(self, doc_id: str) -> None:
+        """删除指定文档的所有章节索引（documentId 与写入侧同一契约：内部整数 ID）"""
+        from app.infra.es import NAVIGATION_INDEX, get_es, get_es_breaker
+
+        try:
+            internal_id = await resolve_internal_document_id(doc_id)
+        except NavigationDocumentIdError as e:
+            logger.warning("es navigation delete skipped", doc_id=doc_id, error=str(e))
+            return
+        es = get_es()
+        try:
+            async with get_es_breaker():
+                await es.delete_by_query(
+                    index=NAVIGATION_INDEX,
+                    body={"query": {"bool": {"filter": [{"term": {"documentId": internal_id}}]}}},
+                )
+        except Exception as e:
+            logger.error(
+                "elasticsearch delete navigation index failed", error=str(e), exc_info=True
+            )
+
+    async def search_sections(
+        self,
+        doc_id: str,
+        query_texts: list[str],
+        size: int = 8,
+    ) -> list[dict[str, Any]]:
+        """
+        多字段加权章节搜索。
+        搜索章节：matchPhrase(20x) + multiMatch multi-field。
+        """
+        from app.infra.es import NAVIGATION_INDEX, get_es, get_es_breaker
+
+        if not query_texts:
+            return []
+
+        try:
+            internal_id = await resolve_internal_document_id(doc_id)
+        except NavigationDocumentIdError as e:
+            logger.warning("es navigation search skipped", doc_id=doc_id, error=str(e))
+            return []
+        es = get_es()
+        should_clauses: list[dict[str, Any]] = []
+        for qt in query_texts:
+            should_clauses.append({"match_phrase": {"title": {"query": qt, "boost": 20.0}}})
+            should_clauses.append({"match_phrase": {"sectionPath": {"query": qt, "boost": 15.0}}})
+            should_clauses.append(
+                {
+                    "multi_match": {
+                        "query": qt,
+                        "fields": [
+                            "title^10",
+                            "sectionPath^8",
+                            "anchorText^5",
+                            "contentText",
+                        ],
+                        "type": "best_fields",
+                    }
+                }
+            )
+        body: dict[str, Any] = {
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"documentId": internal_id}},
+                        {"term": {"nodeType": "1"}},
+                    ],
+                    "should": should_clauses,
+                    "minimum_should_match": 1,
+                }
+            },
+            "size": min(size, 20),
+        }
+        try:
+            async with get_es_breaker():
+                res = await es.search(index=NAVIGATION_INDEX, body=body)
+            hits = res.get("hits", {}).get("hits", [])
+            return [{"_score": h["_score"], **h["_source"]} for h in hits]
+        except Exception as e:
+            logger.error("es search_sections failed", doc_id=doc_id, error=str(e), exc_info=True)
+            return []

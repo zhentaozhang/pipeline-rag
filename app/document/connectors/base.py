@@ -91,10 +91,10 @@ async def process_connector_file(
     )
     from app.db.models.document import Document as DocModel
     from app.db.models.document import DocumentTask
+    from app.document.services.document_async_service import save_log
+    from app.document.services.storage_service import upload_original_file
     from app.document.tasks import trigger_document_pipeline
     from app.infra.id_generator import next_id_int, next_id_str
-    from app.manage.service.document_async_service import save_log
-    from app.manage.service.storage_service import upload_original_file
 
     if not content:
         return ConnectorImportResult(status="skipped", reason="empty_file")

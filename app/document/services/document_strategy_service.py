@@ -10,11 +10,10 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.timeutil import utc_now_naive
-from app.infra.id_generator import next_id
 
 # 策略类型/角色/管道编码的唯一来源是 rules 模块；这里再做一次导出，
 # 因为路由与切块任务历史上都按 document_strategy_service.X 引用，改路径是无谓的破坏。
-from app.manage.service.document_strategy_rules import (
+from app.document.services.document_strategy_rules import (
     PIPELINE_CHILD,
     PIPELINE_PARENT,
     ROLE_ENHANCE,
@@ -29,6 +28,7 @@ from app.manage.service.document_strategy_rules import (
     build_recommendation,
     should_recommend_llm,
 )
+from app.infra.id_generator import next_id
 
 logger = structlog.get_logger(__name__)
 
@@ -102,7 +102,7 @@ async def recommend_strategy(db: AsyncSession, doc_id: str) -> None:
         DocumentStrategyStep,
         DocumentStructureNode,
     )
-    from app.manage.service import document_strategy_rules as rules
+    from app.document.services import document_strategy_rules as rules
 
     logger.info("recommending strategy for document", doc_id=doc_id)
 

@@ -50,7 +50,7 @@ def task_chunk_document(self, parse_result: dict, doc_id: str) -> dict:
     text = parse_result.get("text", "")
 
     async def _do_build():
-        from app.manage.service.document_strategy_service import build_chunks
+        from app.document.services.document_strategy_service import build_chunks
 
         async with _get_mysql_session() as db, db.begin():
             return await build_chunks(db, doc_id, text, self.request.id)

@@ -105,7 +105,7 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
             structure_node_count = 0
             from sqlalchemy import update
 
-            from app.manage.service.document_structure_node_service import save_nodes
+            from app.document.services.document_structure_node_service import save_nodes
 
             async with _get_mysql_session() as session, session.begin():
                 if result.nodes:
@@ -153,7 +153,7 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
         return {"doc_id": doc_id}
 
     # 策略推荐 + 自动确认（可选后处理，失败不影响主流程）
-    from app.manage.service.document_async_service import save_log as _save_log_fn
+    from app.document.services.document_async_service import save_log as _save_log_fn
 
     async def _recommend_and_confirm_strategy():
         doc_internal_id: int | None = None
@@ -161,7 +161,7 @@ def task_parse_document(self, doc_id: str, file_path: str) -> dict:
             from sqlalchemy import select as sa_select
 
             from app.db.models.document import DocumentStrategyPlan
-            from app.manage.service.document_strategy_service import (
+            from app.document.services.document_strategy_service import (
                 confirm_strategy,
                 recommend_strategy,
             )
