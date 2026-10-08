@@ -1,8 +1,11 @@
-"""Celery 应用构造与 worker 进程的观测初始化/回收。"""
+"""Celery 应用构造与 worker 进程的观测初始化/回收。
 
-import asyncio
-from collections.abc import Awaitable
-from typing import Any, TypeVar
+只做装配：任务实现在 app/document/tasks、app/chat/tasks；worker 的共享事件循环在
+app/infra/worker_loop.py。历史上这两段都长在这里，导致 document/tasks 反向依赖
+celery_app、celery_app 又要 import document.dlq 注册死信信号（包级环）。
+"""
+
+from typing import Any
 
 import structlog
 from celery import Celery
@@ -10,8 +13,11 @@ from celery.schedules import crontab
 from celery.signals import worker_process_init, worker_process_shutdown
 
 from app.config import get_settings
+from app.infra.worker_loop import ensure_worker_loop, run_async
 
 logger = structlog.get_logger(__name__)
+
+__all__ = ["celery_app", "make_celery", "run_async", "ensure_worker_loop"]
 
 
 def make_celery() -> Celery:
@@ -66,37 +72,6 @@ celery_app.autodiscover_tasks(["app.document", "app.chat"])
 
 # 注册死信信号处理器（import 位置在 celery_app 创建之后，因 signal 绑定需要 celery_app 就绪）
 import app.document.dlq  # noqa: E402, F401
-
-# ── Worker 进程共享事件循环 ────────────────────────────────────────────────
-# Celery prefork 每个子进程一个事件循环，只 stop 不 close，保证连接池中的
-# aiomysql/asyncpg 连接始终绑定到同一个循环，避免 "Future attached to a
-# different loop" 错误。
-
-_worker_loop: asyncio.AbstractEventLoop | None = None
-
-
-def _ensure_worker_loop() -> asyncio.AbstractEventLoop:
-    """获取或创建 worker 进程的共享事件循环。"""
-    global _worker_loop
-    if _worker_loop is None or _worker_loop.is_closed():
-        _worker_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(_worker_loop)
-    return _worker_loop
-
-
-_T = TypeVar("_T")
-
-
-def run_async(coro: Awaitable[_T]) -> _T:
-    """在共享事件循环中运行协程，阻塞等待并返回结果。
-
-    复用同一个事件循环，避免连接池 Future 跨循环失效。
-    _ensure_worker_loop() 已兜底 is_closed() 重建，无需 try/except。
-    """
-    global _worker_loop
-    loop = _ensure_worker_loop()
-    return loop.run_until_complete(coro)
-
 
 # ── Worker 进程可观测性初始化 ────────────────────────────────────────
 # Celery worker 是独立进程，不经过 FastAPI lifespan，需自行初始化 OTel/Langfuse
