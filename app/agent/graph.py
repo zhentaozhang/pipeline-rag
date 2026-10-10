@@ -15,10 +15,10 @@ from langchain_core.tools import tool
 from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
 
-from app.agent.tools.tavily import tavily_search as _tavily_search_api
 from app.common.llm_client import llm_breaker
 from app.config import get_settings
 from app.safety.tool_registry import ApprovalPolicy
+from app.tools.tavily import tavily_search as _tavily_search_api
 
 logger = logging.getLogger(__name__)
 settings = get_settings()

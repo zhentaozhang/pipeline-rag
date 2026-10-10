@@ -21,7 +21,8 @@ from langchain_core.tools import tool
 
 logger = structlog.get_logger(__name__)
 
-_PROJECT_ROOT = str(Path(__file__).resolve().parents[3])
+# app/tools/code_executor.py → parents[2] 是仓库根（原 app/agent/tools/ 深一层，曾是 parents[3]）
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 
 _SAFE_BUILTINS: dict[str, object] = {
     "abs": abs,
@@ -291,6 +292,6 @@ _RUNNER_CODE = (
     "            pass\n"
     "except Exception:\n"
     "    pass\n"
-    "from app.agent.tools.code_executor import _execute_sync\n"
+    "from app.tools.code_executor import _execute_sync\n"
     "sys.stdout.write(_execute_sync(sys.stdin.read()))\n"
 )

@@ -71,8 +71,8 @@ async def stream_llm_with_tools(
     若无工具调用则直接结束（零额外延迟）；
     若有工具调用则执行工具后第二轮流式输出。
     """
-    from app.agent.tools.code_executor import code_executor as _code_executor_fn
     from app.chat.support import is_dashscope_provider, resolve_provider
+    from app.tools.code_executor import code_executor as _code_executor_fn
 
     openai = get_chat_client()
 

@@ -30,8 +30,8 @@ def _nonempty_context(question: str) -> RagRetrievalContext:
 
 async def test_rag_search_uses_corrective_retrieval(fake_llm, monkeypatch):
     """证据为空时 rag_search 应通过矫正检索获得证据，而不是直接返回空。"""
-    from app.agent.tools.rag_search import rag_search
     from app.rag.engine import RagRetrievalEngine
+    from app.tools.rag_search import rag_search
 
     calls: list[str] = []
 
@@ -54,8 +54,8 @@ async def test_rag_search_uses_corrective_retrieval(fake_llm, monkeypatch):
 
 async def test_rag_search_empty_after_correction_returns_none_message(fake_llm, monkeypatch):
     """矫正后仍无证据时返回未找到提示，而非崩溃。"""
-    from app.agent.tools.rag_search import rag_search
     from app.rag.engine import RagRetrievalEngine
+    from app.tools.rag_search import rag_search
 
     async def fake_retrieve_with_correction(self, plan, tracer=None):
         return _empty_context(plan.original_question)
@@ -70,9 +70,9 @@ async def test_rag_search_empty_after_correction_returns_none_message(fake_llm, 
 
 async def test_rag_search_uses_current_tenant_context(fake_llm, monkeypatch):
     """Agent 工具必须读取当前请求租户，而不是硬编码 default。"""
-    from app.agent.tools.rag_search import rag_search
     from app.common.tenant import Identity, identity_scope
     from app.rag.engine import RagRetrievalEngine
+    from app.tools.rag_search import rag_search
 
     captured: list[str] = []
 
