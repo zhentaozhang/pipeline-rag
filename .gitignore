@@ -79,6 +79,7 @@ frontend/dist/
 .agents/
 .claude/
 .workbuddy-ai/
+.hermes/
 skills-lock.json
 
 # Playwright MCP debug artifacts (local tooling)
