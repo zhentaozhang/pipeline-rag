@@ -147,9 +147,10 @@ ignore = ["E501", "B008"]
 #   chat         → contracts, common, db, infra, observability, config, orchestrator, memory
 #   memory       → common, config, infra, db
 #                  （语义记忆包：事实账本 + 注入层，不往 chat 回跳）
-#   manage       → db, document, observability, common, config
-#   orchestrator → contracts, common, config, rag
+#   manage       → db, document, observability, common, config, orchestrator(仅路由索引删除)
+#   orchestrator → contracts, common, config, rag, document(读导航索引服务)
 #   document     → db, infra, common, config, observability
+#   tools        → common, config, contracts, rag（联网/检索/代码执行，供 agent、mcp、executors 复用）
 #   rag          → contracts, common, infra, db, observability
 #   agent        → infra, common, rag, config
 #   mcp          → rag, common, config
@@ -160,13 +161,18 @@ ignore = ["E501", "B008"]
 #   config       → contracts, observability, safety（仅 Settings 聚合）
 #   contracts    → 叶子
 #
+# pipeline 为什么在 orchestrator：它曾以「跨包基础设施」的名义放在 common，但实际 10 个
+# import 全部来自 orchestrator（9 个 stage + 主编排器）。搬到唯一消费方旁边后，
+# common → observability 的那条边也随之消失。
+#
 # 反常上跳登记（保持现状，不新增）：
 #   1. app/common/llm_client.py → app.infra.circuit_breaker：模型调用必须有熔断，
 #      而熔断注册表是全局单例，放 infra 才能让 common 反向持有的是对象而非状态。
 #   2. app/common/llm_client.py → app.chat.support（函数内）：provider 解析规则历史上
 #      长在 chat 里，抽到 common 会形成 chat↔common 的模块级环。
-#   3. app/common/pipeline.py → app.observability.tracer（函数内）：STAGE_DURATION_SECONDS
-#      是全局指标对象，函数内取是为了避开 import 期的 metrics 注册顺序问题。
+#   3. app/orchestrator/pipeline.py → app.observability.metric_defs（函数内）：
+#      STAGE_DURATION_SECONDS 是全局指标对象，函数内取是为了避开 import 期的 metrics
+#      注册顺序问题。（该模块原在 app/common/pipeline.py，见上「pipeline 为什么在 orchestrator」）
 #   4. app/config/__init__.py → app.observability.settings / app.safety.config：
 #      AppSettings 需要聚合各域的 Settings 子模型，这是配置层的正当聚合。
 #
