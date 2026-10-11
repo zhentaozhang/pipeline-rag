@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin_auth import get_current_user
 from app.api.deps import get_identity
-from app.api.schemas.manage_schema import (
+from app.api.schemas.manage_knowledge_schema import (
     KnowledgeScopeSaveRequest,
     KnowledgeScopeVO,
     KnowledgeTopicSaveRequest,

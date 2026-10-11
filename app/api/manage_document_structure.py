@@ -25,7 +25,7 @@ async def list_structure_nodes(
     db: AsyncSession = Depends(get_db),
     _: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    from app.manage.service.document_structure_node_service import list_structure_nodes
+    from app.document.services.document_structure_node_service import list_structure_nodes
 
     data = await list_structure_nodes(db, doc_id)
     return ApiResponse.ok(data=data)
@@ -41,7 +41,7 @@ async def get_structure_graph(
     db: AsyncSession = Depends(get_db),
     _: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    from app.manage.service.document_structure_node_service import get_structure_graph
+    from app.document.services.document_structure_node_service import get_structure_graph
 
     node_list, edge_list = await get_structure_graph(db, doc_id)
     return ApiResponse.ok(data={"nodes": node_list, "edges": edge_list})

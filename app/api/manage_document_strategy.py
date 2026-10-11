@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin_auth import get_current_user
 from app.api.deps import get_identity
-from app.api.schemas.manage_schema import (
+from app.api.schemas.manage_document_schema import (
     StrategyConfirmRequest,
     StrategyPipelineVO,
     StrategyPlanResponse,
@@ -55,8 +55,8 @@ async def recommend_strategy(
     _: str = Depends(get_current_user),
     identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
+    from app.document.services.document_strategy_service import recommend_strategy
     from app.manage.service.document_access import assert_document_access
-    from app.manage.service.document_strategy_service import recommend_strategy
 
     await assert_document_access(db, doc_id, identity)
     await recommend_strategy(db, doc_id)
@@ -74,8 +74,8 @@ async def query_strategy_plan(
     _: str = Depends(get_current_user),
     identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
+    from app.document.services.document_strategy_service import query_strategy_plan
     from app.manage.service.document_access import assert_document_access
-    from app.manage.service.document_strategy_service import query_strategy_plan
 
     await assert_document_access(db, document_id, identity)
     plan = await query_strategy_plan(db, document_id)
@@ -128,8 +128,8 @@ async def confirm_strategy(
     _: str = Depends(get_current_user),
     identity: Identity = Depends(get_identity),
 ) -> dict[str, Any]:
+    from app.document.services.document_strategy_service import confirm_strategy, normalize_steps
     from app.manage.service.document_access import assert_document_access
-    from app.manage.service.document_strategy_service import confirm_strategy, normalize_steps
 
     await assert_document_access(db, req.document_id, identity)
     user_id = safe_int(req.operator_id, default=1)

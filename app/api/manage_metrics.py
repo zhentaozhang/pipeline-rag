@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin_auth import get_current_user
-from app.api.schemas.manage_schema import OverviewRequest, TrendRequest
+from app.api.schemas.manage_observability_schema import OverviewRequest, TrendRequest
 from app.api.schemas.response import ApiEnvelope, ApiResponse
 from app.db.session import get_db
 from app.manage.service.metrics_service import MetricsService

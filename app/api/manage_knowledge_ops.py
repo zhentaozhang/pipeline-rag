@@ -8,9 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin_auth import get_current_user
 from app.api.deps import get_identity
-from app.api.schemas.manage_schema import (
+from app.api.schemas.manage_document_schema import (
     DocumentProfileVO,
     ProfileBatchRegenerateRequest,
+)
+from app.api.schemas.manage_observability_schema import (
     RouteTraceItemVO,
     RouteTracePageRequest,
     RouteTracePageResponse,
@@ -40,8 +42,8 @@ async def query_profile_detail(
     identity: Identity = Depends(get_identity),
 ) -> dict:
     """POST /manage/knowledge/document/profile/detail — 查询文档画像详情"""
+    from app.document.services.document_profile_service import get_document_profile
     from app.manage.service.document_access import assert_document_access
-    from app.manage.service.document_profile_service import get_document_profile
 
     await assert_document_access(db, doc_id, identity)
     profile = await get_document_profile(db, doc_id)
@@ -76,9 +78,9 @@ async def regenerate_profile(
     identity: Identity = Depends(get_identity),
 ) -> dict:
     """POST /manage/knowledge/document/profile/regenerate — 重新生成文档画像"""
+    from app.document.services.document_profile_service import generate_profile
     from app.infra.minio import download_parsed_text
     from app.manage.service.document_access import assert_document_access
-    from app.manage.service.document_profile_service import generate_profile
 
     await assert_document_access(db, doc_id, identity)
     try:
@@ -111,9 +113,9 @@ async def batch_regenerate_profile(
 ) -> dict:
     """POST /manage/knowledge/document/profile/batch/regenerate"""
     from app.db.session import get_session_factory
+    from app.document.services.document_profile_service import generate_profile
     from app.infra.minio import download_parsed_text
     from app.manage.service.document_access import assert_document_access
-    from app.manage.service.document_profile_service import generate_profile
 
     for doc_id in req.document_ids:
         await assert_document_access(db, doc_id, identity)

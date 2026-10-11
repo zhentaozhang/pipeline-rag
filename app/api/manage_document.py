@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin_auth import get_current_user
 from app.api.deps import get_identity
-from app.api.schemas.manage_schema import (
+from app.api.schemas.manage_document_schema import (
     DocumentPageRequest,
     DocumentPageResponse,
     DocumentVO,
@@ -468,7 +468,7 @@ async def get_document_tasks(
     _: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     """POST /manage/document/task/log/query — 文档处理任务日志"""
-    from app.manage.service.document_async_service import list_by_doc
+    from app.document.services.document_async_service import list_by_doc
 
     tasks = await list_by_doc(db, doc_id)
 
