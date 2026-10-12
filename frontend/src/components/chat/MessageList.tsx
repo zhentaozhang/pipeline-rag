@@ -1,23 +1,10 @@
 import React from 'react';
-import type { ExchangeReference } from '../../types/api';
 import { useChatStore } from '../../store/chatStore';
+import type { Message } from '../../types/api';
 import { ChatMessageItem } from './ChatMessageItem';
 
-export interface Message {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  thinkingSteps?: string[];
-  references?: ExchangeReference[];
-  recommendations?: string[];
-  status?: string;
-  statusText?: string;
-  errorMessage?: string;
-  routeExplain?: Record<string, unknown> | null;
-  exchangeId?: number;
-  createdAt?: string;
-  updatedAt?: string;
-}
+/** 类型本体在 types/chat.ts（领域层，不依赖组件）；这里 re-export 保持既有 import 可用 */
+export type { Message } from '../../types/api';
 
 /**
  * 正在流式生成的那一条单独订阅 streamingDraft。

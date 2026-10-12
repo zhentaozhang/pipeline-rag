@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Copy, ThumbsDown, ThumbsUp } from 'lucide-react';
-import type { Message } from './MessageList';
+import type { Message } from '../../types/chat';
 import { Button } from '../ui/Button';
 import { IconButton } from '../ui/IconButton';
 import { useChatStore } from '../../store/chatStore';
@@ -34,7 +34,40 @@ export const MessageFeedback: React.FC<{ message: Message }> = ({ message }) => 
     }
   };
 
-  const submit = async (value: string) => {
+  /**
+   * 三个动作走两个接口，语义不同：
+   * - 点赞 / 点踩 = 评价，走 `/api/chat/rate`（进 EXCHANGE_RATING_TOTAL 指标、feedback 表）；
+   * - 点踩后填的"期望答案" = ground truth，走 `/api/chat/exchange/feedback`
+   *   （后端要求 groundTruth 非空，只有这条路径能带文本）。
+   *
+   * 之前点赞也走 feedback 接口、把**回答正文**当 groundTruth 上报：既污染了评测集
+   * （模型自己的回答被当成标准答案），又让"有帮助"这条评价完全丢失。
+   */
+  const rate = async (rating: 1 | -1) => {
+    const exchangeId = resolveExchangeId(message);
+    if (!exchangeId) {
+      toast({ title: '无法提交反馈', description: '这条回答还没有对应的交换记录', variant: 'error' });
+      return;
+    }
+    setBusy(true);
+    try {
+      await chatApi.rateExchange(currentConversationId, exchangeId, rating);
+      setDone(true);
+      setPanelOpen(false);
+      toast({
+        title: rating === 1 ? '已记录「有帮助」' : '已提交反馈',
+        description: rating === 1 ? '感谢评价，会用于调整检索与生成策略' : '感谢校对，我们会用它改进检索与生成',
+        variant: 'success'
+      });
+    } catch (error) {
+      toast({ title: '反馈提交失败', description: errorMessage(error, '请稍后重试'), variant: 'error' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 提交期望答案：先落评测集，再记一条"踩"（评价失败不影响已经入库的样本） */
+  const submitGroundTruth = async (value: string) => {
     const exchangeId = resolveExchangeId(message);
     if (!exchangeId) {
       toast({ title: '无法提交反馈', description: '这条回答还没有对应的交换记录', variant: 'error' });
@@ -45,7 +78,8 @@ export const MessageFeedback: React.FC<{ message: Message }> = ({ message }) => 
       await chatApi.submitFeedback(currentConversationId, exchangeId, value);
       setDone(true);
       setPanelOpen(false);
-      toast({ title: '反馈已提交', description: '感谢校对，我们会用它改进检索与生成', variant: 'success' });
+      toast({ title: '反馈已提交', description: '已加入评测集，感谢校对', variant: 'success' });
+      void chatApi.rateExchange(currentConversationId, exchangeId, -1).catch(() => undefined);
     } catch (error) {
       toast({ title: '反馈提交失败', description: errorMessage(error, '请稍后重试'), variant: 'error' });
     } finally {
@@ -62,7 +96,7 @@ export const MessageFeedback: React.FC<{ message: Message }> = ({ message }) => 
         icon={<ThumbsUp size={14} />}
         size="sm"
         disabled={busy || done}
-        onClick={() => void submit(message.content)}
+        onClick={() => void rate(1)}
       />
       <IconButton
         label="这条回答有问题，填写正确答案"
@@ -81,7 +115,7 @@ export const MessageFeedback: React.FC<{ message: Message }> = ({ message }) => 
           className="mt-2 w-full space-y-2"
           onSubmit={(event) => {
             event.preventDefault();
-            void submit(groundTruth.trim());
+            void submitGroundTruth(groundTruth.trim());
           }}
         >
           <label className="sr-only" htmlFor={`${fieldId}-ground-truth`}>

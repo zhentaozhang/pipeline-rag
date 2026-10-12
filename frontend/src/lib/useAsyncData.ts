@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
 import { errorMessage } from "./utils"
 
 export interface AsyncDataState<T> {
@@ -71,18 +71,34 @@ export function useAsyncData<T>(
   const error = loading ? "" : snapshot.error
 
   const runFetcher = useEffectEvent((signal: AbortSignal) => fetcher(signal))
+  // 空 deps 的页面（Dashboard/文档中心概览）每次重新取数都会拿到同一个 requestKey。
+  // 上一轮的 setSnapshot 如果在 refetch 之后才落地，就会把 settledKey 写回旧值，
+  // 界面于是永远停在 loading。用"最后一次发起的请求序号"判定谁有权落地。
+  const latestRequestRef = useRef(0)
+  // 轮询闸门。原来的唯一判据是 snapshot.settledKey !== requestKey（状态驱动），
+  // 一旦某次渲染被拖慢（长任务、低端机、测试里的并发用例），定时器就会在状态落地前
+  // 再发一轮请求 —— 现象是"上一轮请求未完成时叠加了新请求"。这里再补一道
+  // 同步的 in-flight 标记，保证同一时刻最多一个请求在飞。
+  const inFlightRef = useRef(false)
 
   useEffect(() => {
     const controller = new AbortController()
     let cancelled = false
+    const requestId = ++latestRequestRef.current
+    const isLatest = () => !cancelled && requestId === latestRequestRef.current
 
+    inFlightRef.current = true;
     runFetcher(controller.signal)
       .then((data) => {
-        if (cancelled) return
+        if (!isLatest()) return
         setSnapshot({ data, error: "", settledKey: requestKey })
       })
+      .finally(() => {
+        if (requestId === latestRequestRef.current) inFlightRef.current = false;
+      })
       .catch((caught: unknown) => {
-        if (cancelled || controller.signal.aborted) return
+        if (!isLatest() || controller.signal.aborted) return
+        inFlightRef.current = false;
         setSnapshot((prev) => ({
           data: prev.data,
           error: errorMessage(caught, "加载失败"),

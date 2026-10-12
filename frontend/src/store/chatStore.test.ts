@@ -40,7 +40,7 @@ vi.mock('../lib/api', () => ({
 vi.mock('../lib/toast', () => ({ toast: mocks.toast }));
 
 import { CHAT_MODES, useChatStore } from './chatStore';
-import type { Message } from '../components/chat/MessageList';
+import type { Message } from '../types/chat';
 
 let streamCalls: StreamCall[] = [];
 

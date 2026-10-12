@@ -46,7 +46,7 @@ function getEmptyCopy(chatMode: ChatMode, documentName: string): EmptyCopy {
       icon: <FileText size={28} aria-hidden="true" />,
       title: documentName ? `正在就《${documentName}》提问` : '文档问答：先选一篇文档',
       description: documentName
-        ? '回答只依据这篇文档的原文片段，并给出可以展开原文的引用。'
+        ? '回答只依据这篇文档的原文片段，并给出可以展开原文的引用；生成内容仍可能有误，请点开引用核对原文。'
         : '在输入框左侧选择文档，再针对它的内容提问，答案会附上原文出处。',
       prompts: ['这篇文档的核心结论是什么？', '把文档里的关键指标整理成表格', '文档里有哪些限制条件和风险？']
     };
@@ -113,11 +113,23 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({ sidebarOpen, toggl
   };
 
   // 流式 token 只改 store 里的 streamingDraft，用 subscribe 而不是选择器订阅：
-  // 需要的是"动一下滚动条"，不应该为了滚动让整个消息列表每来一个 token 重渲染一次
+  // 需要的是"动一下滚动条"，不应该为了滚动让整个消息列表每来一个 token 重渲染一次。
+  // 再加一层 rAF 合并：一次事件循环里可能有多个 store 变更（setDraft + patchDraft + …），
+  // 每次变更都同步读 scrollHeight 会强制同步布局，一帧里读 N 次就是 N 次重排。
   useEffect(() => {
-    return useChatStore.subscribe(() => {
-      if (pinnedRef.current) scrollToBottom();
-    });
+    let frame: number | null = null;
+    const schedule = () => {
+      if (!pinnedRef.current || frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        scrollToBottom();
+      });
+    };
+    const unsubscribe = useChatStore.subscribe(schedule);
+    return () => {
+      unsubscribe();
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
   }, [scrollToBottom]);
 
   // 新消息到达后回到最新位置。showJump 不在这里复位——滚动本身会触发 handleScroll，
@@ -147,14 +159,24 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({ sidebarOpen, toggl
   }, []);
 
   const emptyCopy = getEmptyCopy(chatMode, selectedDocumentName);
-  const isEmpty = messages.length === 0 && !loadingConversation && !pageError;
+  // 首轮提问时 messages 里只有那条用户消息、回答还在 streamingDraft 里：
+  // 不能用"messages 为空"判断空态，否则提问后引导语会和流式回答同时出现在屏幕上。
+  const hasDraft = useChatStore((state) => state.streamingDraft !== null);
+  const isEmpty = messages.length === 0 && !hasDraft && !loadingConversation && !pageError;
 
   return (
     <div className="relative flex h-full flex-1 flex-col overflow-hidden">
       <header className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-14 items-center justify-between bg-gradient-to-b from-background via-background/80 to-transparent px-4">
         <div className="pointer-events-auto flex items-center gap-2">
+          {/*
+            窄屏的汉堡由 AppLayout 渲染（浮在左上角，xl 以下才出现）；这里只在宽屏补一个：
+            原来两处都不加断点判断，移动端侧栏收起时会同时出现两个"展开侧边栏"按钮，
+            一个在 header 里、一个压在它左边，点哪个都生效但看起来像重复渲染。
+          */}
           {!sidebarOpen ? (
-            <IconButton label="展开侧边栏" icon={<PanelLeft size={18} />} size="md" onClick={toggleSidebar} />
+            <span className="hidden xl:inline-flex">
+              <IconButton label="展开侧边栏" icon={<PanelLeft size={18} aria-hidden="true" />} size="md" onClick={toggleSidebar} />
+            </span>
           ) : null}
           <span className="font-heading text-sm font-medium text-foreground">Pipeline RAG</span>
         </div>
@@ -249,9 +271,6 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({ sidebarOpen, toggl
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-background via-background/95 to-transparent p-4">
         <div className="mx-auto w-full max-w-3xl">
           <ChatInput />
-          <p className="mt-2 hidden text-center text-2xs text-muted-foreground md:block">
-            回答由模型生成，可能不准确；请点开引用核对原文。
-          </p>
         </div>
       </div>
     </div>

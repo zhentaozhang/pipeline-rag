@@ -4,22 +4,16 @@ import TextareaAutosize from 'react-textarea-autosize';
 import { useShallow } from 'zustand/react/shallow';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { Field, Select } from '../ui/Field';
 import { IconButton } from '../ui/IconButton';
-import { CHAT_MODES, useChatStore, type ChatMode } from '../../store/chatStore';
-
-const MODE_ORDER: ChatMode[] = [CHAT_MODES.DOCUMENT, CHAT_MODES.AUTO_DOCUMENT, CHAT_MODES.OPEN_CHAT];
-
-const MODE_LABEL: Record<ChatMode, string> = {
-  DOCUMENT: '文档问答',
-  AUTO_DOCUMENT: '自动选文档',
-  OPEN_CHAT: '开放对话'
-};
-
-const PLACEHOLDER: Record<ChatMode, string> = {
-  DOCUMENT: '就这篇文档提问，回答会附上原文出处',
-  AUTO_DOCUMENT: '问点什么，我会先检索知识库再回答',
-  OPEN_CHAT: '直接对话，不检索知识库'
-};
+import { useChatStore } from '../../store/chatStore';
+import {
+  CHAT_MODES,
+  CHAT_MODE_LABEL as MODE_LABEL,
+  CHAT_MODE_ORDER as MODE_ORDER,
+  CHAT_MODE_PLACEHOLDER as PLACEHOLDER,
+  type ChatMode
+} from '../../lib/chatModes';
 
 export const ChatInput: React.FC = () => {
   const {
@@ -57,9 +51,14 @@ export const ChatInput: React.FC = () => {
   );
 
   const [input, setInput] = useState('');
-  // 切换模式/文档会清空对话，先落进这两个 state 等用户确认
-  const [pendingMode, setPendingMode] = useState<ChatMode | null>(null);
-  const [pendingDocumentId, setPendingDocumentId] = useState<string | null>(null);
+  /**
+   * 切换模式 / 切换文档都会开新对话，先等用户确认。
+   * 两种确认原来是两个 state + 两个 <ConfirmDialog>（文案、按钮、回调各写一遍），
+   * 其实只有"确认后做什么"不同 —— 收成一个待确认意图。
+   */
+  const [pendingChange, setPendingChange] = useState<
+    { kind: 'mode'; mode: ChatMode } | { kind: 'document'; documentId: string } | null
+  >(null);
 
   useEffect(() => {
     void refreshDocumentOptions();
@@ -78,7 +77,7 @@ export const ChatInput: React.FC = () => {
   const requestMode = (mode: ChatMode) => {
     if (mode === chatMode) return;
     if (hasConversation) {
-      setPendingMode(mode);
+      setPendingChange({ kind: 'mode', mode });
       return;
     }
     setChatMode(mode);
@@ -87,10 +86,19 @@ export const ChatInput: React.FC = () => {
   const requestDocument = (documentId: string) => {
     if (documentId === selectedDocumentId) return;
     if (documentId && hasConversation) {
-      setPendingDocumentId(documentId);
+      setPendingChange({ kind: 'document', documentId });
       return;
     }
     setSelectedDocumentId(documentId);
+  };
+
+  const confirmPendingChange = () => {
+    const change = pendingChange;
+    setPendingChange(null);
+    if (!change) return;
+    startNewConversation();
+    if (change.kind === 'mode') setChatMode(change.mode);
+    else setSelectedDocumentId(change.documentId);
   };
 
   return (
@@ -112,44 +120,42 @@ export const ChatInput: React.FC = () => {
 
       <div className="hidden w-full flex-wrap items-center gap-1 xl:flex">
         {MODE_ORDER.map((mode) => (
-          <button
+          <Button
             key={mode}
-            type="button"
+            size="sm"
+            variant="ghost"
             aria-pressed={chatMode === mode}
             disabled={isStreaming}
             onClick={() => requestMode(mode)}
-            className={`rounded-full px-4 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-50 ${
+            className={`rounded-full px-4 font-medium ${
               chatMode === mode
-                ? 'bg-primary/10 text-primary'
-                : 'text-muted-foreground hover:bg-secondary/80'
+                ? 'bg-primary/10 text-primary hover:bg-primary/15'
+                : 'text-muted-foreground'
             }`}
           >
             {MODE_LABEL[mode]}
-          </button>
+          </Button>
         ))}
       </div>
 
       {chatMode === CHAT_MODES.DOCUMENT ? (
         <div className="flex w-full items-center gap-2">
-          <label htmlFor="chat-document-select" className="sr-only">
-            选择要提问的文档
-          </label>
-          <select
-            id="chat-document-select"
-            value={selectedDocumentId}
-            onChange={(event) => requestDocument(event.target.value)}
-            className="max-w-full rounded-md border border-border/60 bg-background px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <option value="">-- 选择文档 --</option>
-            {documentOptions.map((option) => (
-              <option key={option.documentId} value={option.documentId}>
-                {option.documentName}
-              </option>
-            ))}
-          </select>
-          {!selectedDocumentId ? (
-            <span className="text-2xs text-warning">文档问答需要先选一篇文档</span>
-          ) : null}
+          {/* 用共享的 Select（Field 会自动串 label / aria-describedby / aria-invalid），
+              原来这里是一份手写的原生 select，样式与校验提示都没走同一套 */}
+          <Field label="选择要提问的文档" hint={selectedDocumentId ? undefined : '文档问答需要先选一篇文档'} className="max-w-xs flex-1">
+            <Select
+              value={selectedDocumentId}
+              onChange={(event) => requestDocument(event.target.value)}
+              className="h-8 text-xs"
+            >
+              <option value="">-- 选择文档 --</option>
+              {documentOptions.map((option) => (
+                <option key={option.documentId} value={option.documentId}>
+                  {option.documentName}
+                </option>
+              ))}
+            </Select>
+          </Field>
         </div>
       ) : null}
 
@@ -205,35 +211,16 @@ export const ChatInput: React.FC = () => {
       </form>
 
       <ConfirmDialog
-        open={pendingMode !== null}
-        title="切换对话模式？"
-        description={`切换后当前对话将清空，历史消息仍可在左侧会话列表里找回。新问题会以「${
-          pendingMode ? MODE_LABEL[pendingMode] : ''
-        }」模式发起。`}
+        open={pendingChange !== null}
+        title={pendingChange?.kind === 'mode' ? '切换对话模式？' : '更换提问文档？'}
+        description={
+          pendingChange?.kind === 'mode'
+            ? `切换后当前对话将清空，历史消息仍可在左侧会话列表里找回。新问题会以「${MODE_LABEL[pendingChange.mode]}」模式发起。`
+            : '切换后当前对话将清空，避免把两篇文档的答案混在同一条会话里。'
+        }
         confirmLabel="切换并新建对话"
-        onConfirm={() => {
-          if (pendingMode) {
-            startNewConversation();
-            setChatMode(pendingMode);
-          }
-          setPendingMode(null);
-        }}
-        onCancel={() => setPendingMode(null)}
-      />
-
-      <ConfirmDialog
-        open={pendingDocumentId !== null}
-        title="更换提问文档？"
-        description="切换后当前对话将清空，避免把两篇文档的答案混在同一条会话里。"
-        confirmLabel="切换并新建对话"
-        onConfirm={() => {
-          if (pendingDocumentId) {
-            startNewConversation();
-            setSelectedDocumentId(pendingDocumentId);
-          }
-          setPendingDocumentId(null);
-        }}
-        onCancel={() => setPendingDocumentId(null)}
+        onConfirm={confirmPendingChange}
+        onCancel={() => setPendingChange(null)}
       />
     </div>
   );

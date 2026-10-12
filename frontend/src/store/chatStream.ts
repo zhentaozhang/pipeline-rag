@@ -1,4 +1,4 @@
-import type { Message } from '../components/chat/MessageList';
+import type { Message } from '../types/chat';
 import type { ExchangeItem, ExchangeReference, RouteTrace, SessionDetail, StreamEvent } from '../types/api';
 import { chatApi, manageApi } from '../lib/api';
 import { buildChatRouteExplain, buildRouteTraceLookup } from '../lib/knowledgeRoute';

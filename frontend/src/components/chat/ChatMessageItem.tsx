@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Pencil } from 'lucide-react';
-import type { Message } from './MessageList';
+import type { Message } from '../../types/chat';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { MessageFeedback } from './MessageFeedback';
 import { MessageReferences } from './MessageReferences';
@@ -64,9 +64,11 @@ const ChatMessageItemImpl: React.FC<{ message: Message }> = ({ message }) => {
     return (
       <div className="mt-8 mb-6">
         <div className="flex items-start justify-between gap-2">
-          <h2 className="font-heading text-2xl font-semibold leading-snug break-words text-foreground">
+          {/* h3 而不是 h2：页面里已经有 h1（布局标题）和每个分区的 h2，
+              用户提问再占 h2 会让读屏的标题导航把"问题"和"章节"混成一级 */}
+          <h3 className="font-heading text-2xl font-semibold leading-snug break-words text-foreground">
             {message.content}
-          </h2>
+          </h3>
           <IconButton
             label="编辑这条提问并重新发送"
             icon={<Pencil size={14} />}

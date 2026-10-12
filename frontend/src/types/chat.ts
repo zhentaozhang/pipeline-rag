@@ -123,3 +123,26 @@ export interface RetrievalResult {
   gate_passed?: boolean;
   [key: string]: unknown;
 }
+
+/**
+ * 聊天界面里的一条消息（用户提问 / 助手回答 / 流式草稿共用）。
+ *
+ * 之前这个类型定义在 components/chat/MessageList.tsx 里，于是 store、流式运行时、
+ * registry 这些**状态层**文件反过来 import 一个 .tsx 组件文件，只为一个类型：
+ * 依赖方向是反的，也让"纯逻辑能否单测"取决于组件能否被解析。类型属于领域，不属于视图。
+ */
+export interface Message {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinkingSteps?: string[];
+  references?: ExchangeReference[];
+  recommendations?: string[];
+  status?: string;
+  statusText?: string;
+  errorMessage?: string;
+  routeExplain?: Record<string, unknown> | null;
+  exchangeId?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}

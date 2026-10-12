@@ -39,12 +39,13 @@ export const ChatPage: React.FC = () => {
 
   // store 声明的导航意图（删除会话后切到下一条、新建对话回到 /chat）。
   // 放在 store 里而不是让 store import router：状态层不该绑定浏览器历史。
+  // 目标地址已经由 store 拼好（chatPath），这里只判断"是否已经在目标页"，
+  // 原来的两个字符串比较里有一支永远不成立（conversationId 存在时目标不可能是空串）。
   useEffect(() => {
     if (pendingNavigation === null) return;
     consumePendingNavigation();
-    if (pendingNavigation !== `/chat/${conversationId ?? ''}` && pendingNavigation !== (conversationId ? '' : '/chat')) {
-      navigate(pendingNavigation, { replace: true });
-    }
+    const currentPath = conversationId ? `/chat/${conversationId}` : '/chat';
+    if (pendingNavigation !== currentPath) navigate(pendingNavigation, { replace: true });
   }, [pendingNavigation, consumePendingNavigation, navigate, conversationId]);
 
   useEffect(() => {

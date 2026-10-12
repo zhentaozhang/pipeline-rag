@@ -3,7 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Monitor, Moon, PanelLeftClose, Plus, Settings, Sun } from 'lucide-react';
 import { clsx } from 'clsx';
-import { useChatStore, CHAT_MODES, type ChatMode } from '../../store/chatStore';
+import { useChatStore } from '../../store/chatStore';
+import { CHAT_MODE_LABEL, CHAT_MODE_ORDER } from '../../lib/chatModes';
 import { groupSessions } from '../../lib/sessionGrouping';
 import { toast } from '../../lib/toast';
 import { useTheme, type Theme } from '../../lib/useTheme';
@@ -19,11 +20,8 @@ interface SidebarProps {
   drawerMode?: boolean;
 }
 
-const MODE_OPTIONS: { value: ChatMode; label: string }[] = [
-  { value: CHAT_MODES.DOCUMENT, label: '文档问答' },
-  { value: CHAT_MODES.AUTO_DOCUMENT, label: '自动知识库' },
-  { value: CHAT_MODES.OPEN_CHAT, label: '自由对话' },
-];
+/** 模式名的唯一来源（lib/chatModes.ts），侧栏只决定顺序 */
+const MODE_OPTIONS = CHAT_MODE_ORDER.map((mode) => ({ value: mode, label: CHAT_MODE_LABEL[mode] }));
 
 const THEME_OPTIONS: { value: Theme; label: string; icon: typeof Sun }[] = [
   { value: 'light', label: '浅色', icon: Sun },
@@ -157,12 +155,6 @@ export function Sidebar({ isOpen, toggleSidebar, drawerMode = false }: SidebarPr
           className="h-8 flex-1 justify-start gap-2 px-2 text-sm font-medium"
           onClick={handleNewChat}
         >
-          <span
-            aria-hidden="true"
-            className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-primary/15 text-2xs font-bold text-primary"
-          >
-            C
-          </span>
           新对话
           <Plus size={14} aria-hidden="true" className="ml-auto opacity-70" />
         </Button>

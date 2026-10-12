@@ -1,4 +1,4 @@
-import type { Message } from '../components/chat/MessageList';
+import type { Message } from '../types/chat';
 import type { StreamHandle } from './chatStream';
 
 /**

@@ -1,20 +1,17 @@
 import { create } from 'zustand';
 
-import type { Message } from '../components/chat/MessageList';
+import type { Message } from '../types/chat';
 import type { ChatSession, DocumentOption } from '../types/api';
 import { chatApi, createConversationId } from '../lib/api';
+import { CHAT_MODES, type ChatMode } from '../lib/chatModes';
 import { toast } from '../lib/toast';
 import { errorMessage } from '../lib/utils';
 import { createUserMessage, loadConversationPayload, runTurn, type StreamHandle } from './chatStream';
 import { chatRuntimes, type RuntimeState } from './chatRuntimeRegistry';
 
-export const CHAT_MODES = {
-  DOCUMENT: 'DOCUMENT',
-  AUTO_DOCUMENT: 'AUTO_DOCUMENT',
-  OPEN_CHAT: 'OPEN_CHAT'
-} as const;
-
-export type ChatMode = typeof CHAT_MODES[keyof typeof CHAT_MODES];
+// 模式常量与中文名收在 lib/chatModes.ts；这里 re-export 只为不改动既有 import 路径
+export { CHAT_MODES } from '../lib/chatModes';
+export type { ChatMode } from '../lib/chatModes';
 
 /** 页面级错误的来源：决定「重试」按钮重新拉什么，避免一错就全屏提示 */
 export type PageErrorScope = 'sessions' | 'conversation' | '';
@@ -56,7 +53,6 @@ interface ChatState {
   setChatMode: (mode: ChatMode) => void;
   setSelectedDocumentId: (id: string) => void;
   sendMessage: (question: string) => Promise<void>;
-  enqueueQuestion: (question: string) => void;
   clearPendingQuestion: () => void;
   regenerate: (assistantMessageId: string) => Promise<void>;
   retryLast: () => Promise<void>;
@@ -76,64 +72,21 @@ export const useChatStore = create<ChatState>((set, get) => {
   const runtimeOf = (conversationId: string): RuntimeState =>
     chatRuntimes.runtimeOf(conversationId);
 
-  // 兼容别名：原代码用 `running[id]` / `handles[id]` / `deleted.has(id)` 读写，
-  // 语义原样保留（只是换成 registry 的 Map/Set），避免把 500 行 store 全量重写。
-  const running: Record<string, boolean> = new Proxy(
-    {},
-    {
-      get: (_t, key: string) => chatRuntimes.isRunning(key) || undefined,
-      set: (_t, key: string, value: boolean) => {
-        chatRuntimes.markRunning(key, Boolean(value));
-        return true;
-      },
-      deleteProperty: (_t, key: string) => {
-        chatRuntimes.markRunning(key, false);
-        return true;
-      },
-      has: (_t, key: string) => chatRuntimes.isRunning(key),
-      ownKeys: () => chatRuntimes.runningIds(),
-      getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
-    }
-  );
-
-  const stopping: Record<string, boolean> = new Proxy(
-    {},
-    {
-      get: (_t, key: string) => chatRuntimes.isStopping(key) || undefined,
-      set: (_t, key: string, value: boolean) => {
-        chatRuntimes.markStopping(key, Boolean(value));
-        return true;
-      },
-      deleteProperty: (_t, key: string) => {
-        chatRuntimes.markStopping(key, false);
-        return true;
-      },
-      has: (_t, key: string) => chatRuntimes.isStopping(key),
-      ownKeys: () => [],
-      getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
-    }
-  );
-
-  const handles: Record<string, StreamHandle> = new Proxy({} as Record<string, StreamHandle>, {
-    get: (_t, key: string) => chatRuntimes.handleOf(key) ?? undefined,
-    set: (_t, key: string, value: StreamHandle) => {
-      chatRuntimes.setHandle(key, value ?? null);
-      return true;
-    },
-    deleteProperty: (_t, key: string) => {
-      chatRuntimes.setHandle(key, null);
-      return true;
-    },
-    has: (_t, key: string) => chatRuntimes.handleOf(key) !== null,
-    ownKeys: () => [],
-    getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
-  });
-
-  const deleted = {
-    add: (id: string) => chatRuntimes.markDeleted(id),
-    delete: (id: string) => chatRuntimes.unmarkDeleted(id),
-    has: (id: string) => chatRuntimes.isDeleted(id),
-  };
+  // 运行态读写的薄封装。原来这里是三个 Proxy（running / stopping / handles）加一个
+  // deleted 对象，把 Map/Set 伪装成 Record 让旧代码"读起来不变"——代价是每个读写都要
+  // 走一遍 Proxy trap，且 Object.keys/delete 的语义全靠自己维护。既然调用点只有本文件，
+  // 直接调 registry 的方法，少一层间接。
+  const isRunning = (conversationId: string) => chatRuntimes.isRunning(conversationId);
+  const isStopping = (conversationId: string) => chatRuntimes.isStopping(conversationId);
+  const handleOf = (conversationId: string) => chatRuntimes.handleOf(conversationId);
+  const runningIds = () => chatRuntimes.runningIds();
+  const setRunning = (conversationId: string, value: boolean) =>
+    chatRuntimes.markRunning(conversationId, value);
+  const setStopping = (conversationId: string, value: boolean) =>
+    chatRuntimes.markStopping(conversationId, value);
+  const setHandle = (conversationId: string, handle: StreamHandle | null) =>
+    chatRuntimes.setHandle(conversationId, handle);
+  const isDeleted = (conversationId: string) => chatRuntimes.isDeleted(conversationId);
 
   /** 把当前会话的可见状态写回缓存，供切换/后台完成时使用 */
   const persistCurrent = () => {
@@ -157,10 +110,10 @@ export const useChatStore = create<ChatState>((set, get) => {
         messages: runtime.messages,
         streamingDraft: runtime.draft,
         pendingQuestion: runtime.pending,
-        isStreaming: Boolean(running[conversationId]),
-        isStopping: Boolean(stopping[conversationId]),
-        currentStreamHandle: handles[conversationId] || null,
-        runningConversationIds: Object.keys(running)
+        isStreaming: isRunning(conversationId),
+        isStopping: isStopping(conversationId),
+        currentStreamHandle: handleOf(conversationId),
+        runningConversationIds: runningIds()
       });
       return;
     }
@@ -172,20 +125,23 @@ export const useChatStore = create<ChatState>((set, get) => {
       isStreaming: false,
       isStopping: false,
       currentStreamHandle: null,
-      runningConversationIds: Object.keys(running)
+      runningConversationIds: runningIds()
     });
   };
 
+  /** 会话 id → 地址栏目标。集中在一处，避免每个 action 各自拼 `/chat/${id}` 漏掉空值分支 */
+  const chatPath = (conversationId: string) => (conversationId ? `/chat/${conversationId}` : '/chat');
+
   const syncCurrentRunning = (conversationId: string) => {
     if (get().currentConversationId !== conversationId) {
-      set({ runningConversationIds: Object.keys(running) });
+      set({ runningConversationIds: runningIds() });
       return;
     }
     set({
-      isStreaming: Boolean(running[conversationId]),
-      isStopping: Boolean(stopping[conversationId]),
-      currentStreamHandle: handles[conversationId] || null,
-      runningConversationIds: Object.keys(running)
+      isStreaming: isRunning(conversationId),
+      isStopping: isStopping(conversationId),
+      currentStreamHandle: handleOf(conversationId),
+      runningConversationIds: runningIds()
     });
   };
 
@@ -223,11 +179,11 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   /** 结束流式：草稿落成正式消息，再决定是否发出排队的问题 */
   const finishTurn = (conversationId: string) => {
-    if (deleted.has(conversationId)) {
-      delete handles[conversationId];
-      delete running[conversationId];
-      delete stopping[conversationId];
-      set({ runningConversationIds: Object.keys(running) });
+    if (isDeleted(conversationId)) {
+      setHandle(conversationId, null);
+      setRunning(conversationId, false);
+      setStopping(conversationId, false);
+      set({ runningConversationIds: runningIds() });
       return;
     }
     const runtime = runtimeOf(conversationId);
@@ -239,9 +195,9 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     const queued =
       get().currentConversationId === conversationId ? get().pendingQuestion : runtime.pending;
-    delete handles[conversationId];
-    delete running[conversationId];
-    delete stopping[conversationId];
+    setHandle(conversationId, null);
+    setRunning(conversationId, false);
+    setStopping(conversationId, false);
 
     if (get().currentConversationId === conversationId) {
       set({
@@ -250,14 +206,14 @@ export const useChatStore = create<ChatState>((set, get) => {
         isStreaming: false,
         isStopping: false,
         currentStreamHandle: null,
-        runningConversationIds: Object.keys(running)
+        runningConversationIds: runningIds()
       });
     } else {
       runtime.draft = null;
       runtime.pending = queued || '';
       runtime.stopping = false;
       runtime.handle = null;
-      set({ runningConversationIds: Object.keys(running) });
+      set({ runningConversationIds: runningIds() });
     }
 
     void get().refreshSessions();
@@ -275,11 +231,11 @@ export const useChatStore = create<ChatState>((set, get) => {
   /** 跑一轮流式；调用方负责先把用户问题放进 messages */
   const runStream = async (question: string, conversationId: string) => {
     const { chatMode, selectedDocumentId } = get();
-    running[conversationId] = true;
+    setRunning(conversationId, true);
     if (get().currentConversationId === conversationId) {
       set({ isStreaming: true, isStopping: false, pageError: '', pageErrorScope: '' });
     } else {
-      set({ runningConversationIds: Object.keys(running) });
+      set({ runningConversationIds: runningIds() });
     }
 
     await runTurn({ conversationId, chatMode, selectedDocumentId }, question, {
@@ -289,29 +245,29 @@ export const useChatStore = create<ChatState>((set, get) => {
       },
       patchDraft: (updater) => patchDraft(conversationId, updater),
       setStreamHandle: (handle) => {
-        if (handle) handles[conversationId] = handle;
-        else delete handles[conversationId];
+        setHandle(conversationId, handle);
         syncCurrentRunning(conversationId);
       },
       onFinish: () => finishTurn(conversationId)
     });
   };
 
+  /**
+   * 新对话先向后端登记一个会话 id，失败再退回本地 id（离线/接口异常时仍可继续对话）。
+   * 之前这里把 chatApi 强转成一个 createSession 可选的类型再判断"有没有这个方法"，
+   * 但 createSession 在 api/chat.ts 里是必存在的——那段判断永远不会走 else 分支，
+   * 只是把真实的失败原因（网络/鉴权）藏了起来。
+   */
   const ensureConversationId = async (): Promise<string> => {
     const current = get().currentConversationId;
     if (current) return current;
-    const api = chatApi as typeof chatApi & {
-      createSession?: () => Promise<{ conversationId: string }>;
-    };
-    let conversationId = '';
+    let conversationId: string;
     try {
-      if (api.createSession) {
-        const created = await api.createSession();
-        conversationId = created?.conversationId || '';
-      }
+      conversationId = (await chatApi.createSession())?.conversationId || '';
     } catch {
       conversationId = '';
     }
+    // 登记失败（离线/鉴权异常）时用本地 id 兜底，本轮仍可继续，刷新后再以后端为准
     if (!conversationId) conversationId = createConversationId();
     set({ currentConversationId: conversationId });
     return conversationId;
@@ -379,7 +335,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         pageError: '',
         pageErrorScope: '',
         // 地址栏必须回到 /chat：否则停在旧会话 id 上，刷新会把用户"送回"刚才那段对话
-        pendingNavigation: '/chat',
+        pendingNavigation: chatPath(''),
       });
     },
 
@@ -413,7 +369,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       const existing = chatRuntimes.hasRuntime(conversationId)
         ? chatRuntimes.runtimeOf(conversationId)
         : null;
-      if (!force && existing && (existing.messages.length > 0 || existing.draft || running[conversationId])) {
+      if (!force && existing && (existing.messages.length > 0 || existing.draft || isRunning(conversationId))) {
         activate(conversationId);
         return;
       }
@@ -439,8 +395,8 @@ export const useChatStore = create<ChatState>((set, get) => {
       const snapshot = get().sessions;
       const wasCurrent = get().currentConversationId === conversationId;
 
-      deleted.add(conversationId);
-      const handle = handles[conversationId];
+      chatRuntimes.markDeleted(conversationId);
+      const handle = handleOf(conversationId);
       if (handle) handle.controller.abort();
       // 一次清空：runtime 草稿、流句柄、运行/停止标记（registry.drop）
       chatRuntimes.drop(conversationId);
@@ -454,25 +410,25 @@ export const useChatStore = create<ChatState>((set, get) => {
         if (next) {
           void get().loadConversation(next.conversationId);
           // 地址栏必须跟着换：否则 URL 停在已删除的会话上，刷新即失败态。
-          set({ pendingNavigation: `/chat/${next.conversationId}` });
+          set({ pendingNavigation: chatPath(next.conversationId) });
         } else {
           activate('');
-          set({ pendingNavigation: '/chat' });
+          set({ pendingNavigation: chatPath('') });
         }
       }
       try {
         await chatApi.deleteSession(conversationId);
         toast({ title: '会话已删除', variant: 'success' });
       } catch (error) {
-        deleted.delete(conversationId);
+        chatRuntimes.unmarkDeleted(conversationId);
         set({ sessions: snapshot });
         if (wasCurrent) {
           void get().loadConversation(conversationId);
-          set({ pendingNavigation: `/chat/${conversationId}` });
+          set({ pendingNavigation: chatPath(conversationId) });
         }
         toast({ title: '删除会话失败', description: errorMessage(error, '已恢复该会话，请稍后重试'), variant: 'error' });
       } finally {
-        set({ runningConversationIds: Object.keys(running) });
+        set({ runningConversationIds: runningIds() });
       }
     },
 
@@ -518,7 +474,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       const text = question.trim();
       if (!text) return;
       const currentId = get().currentConversationId;
-      if (currentId && running[currentId]) {
+      if (currentId && isRunning(currentId)) {
         // 流式中提交：排队等本轮结束，绝不覆盖正在流的那条
         set({ pendingQuestion: text });
         return;
@@ -533,10 +489,6 @@ export const useChatStore = create<ChatState>((set, get) => {
       await runStream(text, conversationId);
     },
 
-    enqueueQuestion: (question) => {
-      const text = question.trim();
-      if (text) set({ pendingQuestion: text });
-    },
     clearPendingQuestion: () => set({ pendingQuestion: '' }),
 
     regenerate: async (assistantMessageId) => {
@@ -544,7 +496,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       const target = state.messages.findIndex((item) => item.id === assistantMessageId);
       if (target < 0) return;
       const conversationId = await ensureConversationId();
-      if (running[conversationId]) return;
+      if (isRunning(conversationId)) return;
       let userIndex = -1;
       for (let index = target - 1; index >= 0; index -= 1) {
         if (state.messages[index].role === 'user') {
@@ -570,17 +522,17 @@ export const useChatStore = create<ChatState>((set, get) => {
       const index = state.messages.findIndex((item) => item.id === userMessageId);
       if (index < 0 || !text) return;
       const conversationId = await ensureConversationId();
-      if (running[conversationId]) return;
+      if (isRunning(conversationId)) return;
       // 改问题等于重开这一轮：该消息之后的旧回答全部作废
       replaceMessages(conversationId, [...state.messages.slice(0, index), createUserMessage(text)]);
       await runStream(text, conversationId);
     },
     stopStreaming: async () => {
       const conversationId = get().currentConversationId;
-      if (!conversationId || !running[conversationId]) return;
-      const handle = handles[conversationId];
+      if (!conversationId || !isRunning(conversationId)) return;
+      const handle = handleOf(conversationId);
       if (!handle) return;
-      stopping[conversationId] = true;
+      setStopping(conversationId, true);
       if (get().currentConversationId === conversationId) set({ isStopping: true });
       const markStopped = (text?: string) =>
         patchDraft(conversationId, (current) => ({
@@ -592,7 +544,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         const result = await chatApi.stopSession(conversationId);
         markStopped(String(result?.message || ''));
       } catch (error) {
-        delete stopping[conversationId];
+        setStopping(conversationId, false);
         if (get().currentConversationId === conversationId) set({ isStopping: false });
         toast({ title: '停止生成失败', description: errorMessage(error, '请稍后重试'), variant: 'error' });
         return;
