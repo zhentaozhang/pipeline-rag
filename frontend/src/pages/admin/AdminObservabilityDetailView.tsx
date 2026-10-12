@@ -8,7 +8,7 @@ import {
   formatDateTime,
   formatExecutionMode,
   formatStatusLabel,
-  statusTone,
+  statusToneOf,
 } from '../../lib/observabilityHelpers';
 import { useAsyncData } from '../../lib/useAsyncData';
 import type { ChannelExecution, ExchangeReference, RetrievalResult, SessionDetail } from '../../types/api';
@@ -22,11 +22,7 @@ import { AdminStatusBadge } from '../../components/admin/AdminStatusBadge';
 import { RAGSankeyView } from '../../components/admin/RAGSankeyView';
 import { StageTimeline, type StageTrace } from '../../components/admin/observability/StageTimeline';
 import { formatCost, formatMs, loadFailure } from '../../components/admin/adminFormat';
-
-interface UsageTrace {
-  totalTokens?: number;
-  estimatedCost?: number;
-}
+import { usageOfExchange } from '../../lib/exchangeUsage';
 
 interface ExchangeDetailResponse {
   exchange?: Record<string, unknown>;
@@ -38,17 +34,6 @@ interface DetailBundle {
   exchangeDetail: ExchangeDetailResponse | null;
   channelExecutions: ChannelExecution[];
   retrievalResults: RetrievalResult[];
-}
-
-function usageOf(exchange: Record<string, unknown> | null): { tokens: number; cost: number } {
-  const traces = (exchange?.debugTrace as { modelUsageTraces?: UsageTrace[] } | undefined)?.modelUsageTraces ?? [];
-  return traces.reduce(
-    (acc, item) => ({
-      tokens: acc.tokens + Number(item?.totalTokens ?? 0),
-      cost: acc.cost + Number(item?.estimatedCost ?? 0),
-    }),
-    { tokens: 0, cost: 0 }
-  );
 }
 
 /** 单轮问答的执行链路：阶段耗时、检索漏斗、引用与最终回答 */
@@ -77,11 +62,10 @@ export const AdminObservabilityDetailView: React.FC = () => {
   const session = data?.session ?? null;
   const exchange = data?.exchangeDetail?.exchange ?? null;
   const stageTraces = data?.exchangeDetail?.stageTraces ?? [];
-  const usage = usageOf(exchange);
+  const usage = usageOfExchange(exchange);
   const references = (exchange?.references as ExchangeReference[] | undefined) ?? [];
   const recommendations = (exchange?.recommendations as string[] | undefined) ?? [];
   const narrative = exchange ? buildExchangeStatusNarrative(exchange) : '这页只负责看这一轮的执行链路。';
-  const tone = String(statusTone(exchange?.status as string | undefined));
 
   return (
     <div className="flex flex-col gap-6">
@@ -117,7 +101,7 @@ export const AdminObservabilityDetailView: React.FC = () => {
         <>
           <div className="flex flex-wrap items-center gap-2">
             <AdminStatusBadge label={formatChatMode(session?.chatMode)} />
-            <AdminStatusBadge label={formatStatusLabel(String(exchange?.status ?? ''))} tone={tone === 'completed' ? 'success' : tone === 'failed' || tone === 'error' ? 'destructive' : tone === 'running' ? 'primary' : 'default'} />
+            <AdminStatusBadge label={formatStatusLabel(String(exchange?.status ?? ''))} tone={statusToneOf(exchange?.status as string | undefined)} />
             {exchange?.executionMode ? <AdminStatusBadge label={formatExecutionMode(String(exchange.executionMode))} /> : null}
             <span className="font-mono text-2xs text-muted-foreground">exchange #{exchangeId}</span>
           </div>
@@ -138,7 +122,7 @@ export const AdminObservabilityDetailView: React.FC = () => {
               },
               {
                 label: 'Token / 成本',
-                value: `${usage.tokens || Number(exchange?.tokensUsed ?? 0)} / ${formatCost(usage.cost)}`,
+                value: `${usage.tokens} / ${formatCost(usage.cost)}`,
               },
             ]}
             columns={5}

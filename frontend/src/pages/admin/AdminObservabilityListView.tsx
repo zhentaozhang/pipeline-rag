@@ -2,7 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { RefreshCw, Search } from 'lucide-react';
 import { chatApi } from '../../lib/api';
-import { formatChatMode, formatDateTime, formatStatusLabel, statusTone } from '../../lib/observabilityHelpers';
+import { formatChatMode, formatDateTime, formatStatusLabel, statusTone, statusToneOf } from '../../lib/observabilityHelpers';
 import { useAsyncData } from '../../lib/useAsyncData';
 import { useUrlFilters } from '../../lib/useUrlFilters';
 import type { SessionPageResult } from '../../lib/api';
@@ -16,15 +16,12 @@ import { AdminPageHeader } from '../../components/admin/AdminPageHeader';
 import { AdminStatGrid } from '../../components/admin/AdminStatGrid';
 import { AdminStatusBadge } from '../../components/admin/AdminStatusBadge';
 import { useDebouncedValue } from '../../components/admin/useDebouncedValue';
+import { CHAT_MODE_FILTER_OPTIONS } from '../../lib/chatModes';
 import { loadFailure } from '../../components/admin/adminFormat';
 
 const DEFAULT_FILTERS = { q: '', mode: 'ALL', status: 'ALL', page: '1', size: '12' };
-const MODE_OPTIONS = [
-  { value: 'ALL', label: '全部模式' },
-  { value: 'DOCUMENT', label: '文档问答' },
-  { value: 'AUTO_DOCUMENT', label: '自动文档' },
-  { value: 'OPEN_CHAT', label: '开放对话' },
-];
+// 模式名与聊天端共用一份（lib/chatModes.ts）：后台这里的"自动文档"曾是第四个叫法
+const MODE_OPTIONS = CHAT_MODE_FILTER_OPTIONS;
 const STATUS_OPTIONS = [
   { value: 'ALL', label: '全部状态' },
   { value: 'RUNNING', label: '运行中' },
@@ -154,20 +151,19 @@ export const AdminObservabilityListView: React.FC = () => {
       ) : (
         <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {sessions.map((session) => {
-            const tone = statusTone(session.latestTurnStatus);
             return (
               <li key={session.conversationId}>
                 <Link
                   to={`/admin/observability/${session.conversationId}`}
                   className={`flex h-full flex-col gap-2 rounded-xl border bg-card p-4 transition-colors hover:border-primary/40 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                    tone === 'failed' || tone === 'error' ? 'border-destructive/30' : 'border-border'
+                    statusTone(session.latestTurnStatus) === 'failed' ? 'border-destructive/30' : 'border-border'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                       {session.title || '未命名会话'}
                     </span>
-                    <AdminStatusBadge label={formatStatusLabel(session.latestTurnStatus)} tone={tone === 'error' ? 'destructive' : tone === 'failed' ? 'destructive' : tone === 'running' ? 'primary' : tone === 'completed' ? 'success' : 'default'} />
+                    <AdminStatusBadge label={formatStatusLabel(session.latestTurnStatus)} tone={statusToneOf(session.latestTurnStatus)} />
                   </div>
                   <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
                     {session.latestUserMessage || session.latestAssistantMessage || '这轮还没有消息内容。'}

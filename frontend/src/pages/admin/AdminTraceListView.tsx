@@ -12,7 +12,6 @@ import { DataTable, TablePagination, type DataTableColumn } from '../../componen
 import { FilterBar, FilterSelect, FilterSearch } from '../../components/ui/FilterBar';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { AdminPageHeader } from '../../components/admin/AdminPageHeader';
-import { AdminPanel } from '../../components/admin/AdminPanel';
 import { AdminStatGrid } from '../../components/admin/AdminStatGrid';
 import { AdminStatusBadge } from '../../components/admin/AdminStatusBadge';
 import { formatMs, formatNumber, loadFailure } from '../../components/admin/adminFormat';
@@ -131,7 +130,8 @@ export const AdminTraceListView: React.FC = () => {
             ]}
           />
 
-          <AdminPanel bodyClassName="flex flex-col gap-3">
+          {/* 表格自己就是一块卡片：外面再套 AdminPanel 会得到"卡片里套卡片"的双层描边 */}
+          <div className="flex flex-col gap-3">
             <FilterBar>
               <FilterSearch
                 label="会话 ID"
@@ -178,7 +178,7 @@ export const AdminTraceListView: React.FC = () => {
                 />
               }
             />
-          </AdminPanel>
+          </div>
         </>
       )}
     </div>

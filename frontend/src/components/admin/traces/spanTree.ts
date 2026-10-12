@@ -28,8 +28,14 @@ export function buildSpanTree(spans: TraceSpan[]): SpanNode[] {
     ordered.push({ ...root, depth: 0 });
     walk(root.spanId, 1);
   });
+  // 兜底：环状 parent 引用会让上面的 DFS 漏掉一些 span。
+  // 用 Set 判重而不是 ordered.some(...)：后者是 O(n²)，链路长了会明显拖慢瀑布图。
+  const visited = new Set(ordered.map((item) => item.spanId));
   spans.forEach((span) => {
-    if (!ordered.some((item) => item.spanId === span.spanId)) ordered.push({ ...span, depth: 0 });
+    if (!visited.has(span.spanId)) {
+      visited.add(span.spanId);
+      ordered.push({ ...span, depth: 0 });
+    }
   });
   return ordered;
 }

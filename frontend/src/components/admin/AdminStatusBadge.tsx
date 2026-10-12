@@ -1,7 +1,8 @@
 import React from 'react';
 import { normalizeCode } from '../../lib/manageFormat';
 
-export type AdminStatusTone = 'success' | 'warning' | 'destructive' | 'primary' | 'default';
+/** 语义色调的联合类型定义在 lib 层（statusToneOf 要用），这里沿用旧名字导出 */
+export type AdminStatusTone = import('../../lib/observabilityHelpers').StatusBadgeTone;
 
 interface AdminStatusBadgeProps {
   label?: string | null;

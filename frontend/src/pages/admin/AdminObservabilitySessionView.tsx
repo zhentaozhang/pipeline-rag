@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { chatApi } from '../../lib/api';
-import { formatChatMode, formatDateTime, formatStatusLabel, statusTone } from '../../lib/observabilityHelpers';
+import { formatChatMode, formatDateTime, formatStatusLabel, statusToneOf } from '../../lib/observabilityHelpers';
 import { useAsyncData } from '../../lib/useAsyncData';
 import { toast } from '../../lib/toast';
 import { actionFailure, loadFailure } from '../../components/admin/adminFormat';
@@ -15,20 +15,12 @@ import { AdminPageHeader } from '../../components/admin/AdminPageHeader';
 import { AdminStatusBadge } from '../../components/admin/AdminStatusBadge';
 import { AdminStatGrid } from '../../components/admin/AdminStatGrid';
 import { ExchangeTimeline } from '../../components/admin/observability/ExchangeTimeline';
+import { totalUsageOfExchanges } from '../../lib/exchangeUsage';
 import { SessionMemoryPanel } from '../../components/admin/observability/SessionMemoryPanel';
 
 const POLL_INTERVAL = 2500;
 
 
-
-const TONE_MAP: Record<string, 'success' | 'warning' | 'destructive' | 'primary' | 'default'> = {
-  success: 'success',
-  completed: 'success',
-  warning: 'warning',
-  failed: 'destructive',
-  error: 'destructive',
-  running: 'primary',
-};
 
 /** 单会话观测：轮次时间线 + 记忆摘要；运行中会话自动轮询，避免手动刷新 */
 export const AdminObservabilitySessionView: React.FC = () => {
@@ -65,11 +57,9 @@ export const AdminObservabilitySessionView: React.FC = () => {
   };
 
   const exchanges = Array.isArray(session?.exchanges) ? [...session!.exchanges].reverse() : [];
-  const totalTokens = exchanges.reduce((sum, item) => {
-    const trace = (item.debugTrace ?? null) as { modelUsageTraces?: Array<{ totalTokens?: number }> } | null;
-    const traces = Array.isArray(trace?.modelUsageTraces) ? trace!.modelUsageTraces! : [];
-    return sum + traces.reduce((inner, usage) => inner + Number(usage?.totalTokens ?? 0), Number(item.tokensUsed ?? 0));
-  }, 0);
+  // 与轮次时间线、轮次详情页共用同一口径（lib/exchangeUsage.ts）：
+  // 这里原来的写法把 tokensUsed 和 modelUsageTraces 相加，等于重复计算。
+  const totalTokens = totalUsageOfExchanges(exchanges).tokens;
 
   return (
     <div className="flex flex-col gap-6">
@@ -113,7 +103,7 @@ export const AdminObservabilitySessionView: React.FC = () => {
             <AdminStatusBadge label={formatChatMode(session.chatMode)} />
             <AdminStatusBadge
               label={formatStatusLabel(session.latestTurnStatus)}
-              tone={TONE_MAP[String(statusTone(session.latestTurnStatus))] ?? 'default'}
+              tone={statusToneOf(session.latestTurnStatus)}
             />
             {running ? (
               <span className="text-2xs text-muted-foreground">运行中，每 {POLL_INTERVAL / 1000}s 自动刷新</span>
