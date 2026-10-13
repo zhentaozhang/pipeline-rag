@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { RefreshCw, Search } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { manageApi } from '../../lib/api';
 import { normalizeCode } from '../../lib/manageFormat';
 import { useAsyncData } from '../../lib/useAsyncData';
@@ -143,10 +143,6 @@ export const AdminDocumentListView: React.FC = () => {
             onChange={(value) => patchFilters({ q: value, page: '1' })}
             placeholder="按名称、文件名或标签搜索"
           />
-          <p className="flex items-center gap-1.5 pb-1 text-2xs text-muted-foreground">
-            <Search size={12} aria-hidden="true" />
-            筛选条件会写进 URL，刷新和后退都不会丢
-          </p>
         </FilterBar>
 
         <DocumentTable

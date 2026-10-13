@@ -14,6 +14,11 @@ const OPERATOR_ID = '10001';
 const ACCEPT =
   '.pdf,.doc,.docx,.txt,.md,.html,.htm,.csv,.xlsx,.xls,.pptx';
 
+/** 提示文案直接从 accept 派生，避免"支持的格式"和真正能选的文件类型再次对不上 */
+const ACCEPT_LABEL = ACCEPT.split(',')
+  .map((ext) => ext.replace('.', '').toUpperCase())
+  .join(' / ');
+
 /** 前端预估上限，与后端 document_service.py 的 200MB 保持一致 */
 const MAX_FILE_BYTES = 200 * 1024 * 1024;
 
@@ -83,7 +88,7 @@ export const UploadPanel: React.FC<{ onUploaded: (result: Record<string, unknown
 
   const submit = async () => {
     if (!file) {
-      setFileError('还没有选择文件。请点击上方虚线框选择 PDF / DOC / DOCX / TXT / MD / HTML 文件后再上传。');
+      setFileError(`还没有选择文件。请点击上方虚线框选择 ${ACCEPT_LABEL} 文件后再上传。`);
       return;
     }
     setUploading(true);

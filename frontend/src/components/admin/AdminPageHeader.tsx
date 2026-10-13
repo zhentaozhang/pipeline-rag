@@ -20,12 +20,16 @@ export const AdminPageHeader: React.FC<AdminPageHeaderProps> = ({
 }) => (
   <div className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-start sm:justify-between">
     <div className="min-w-0">
+      {/*
+        标题必须在最前面：14 个后台页面共用这个 header，此前 h1 之上先渲染了 eyebrow，
+        读屏/SEO 的标题层级从 span 开始，且 AdminLayout 里没有任何 h1 之外的标题层级锚点。
+      */}
+      <h1 className="text-xl font-semibold text-foreground">{title}</h1>
       {eyebrow ? (
-        <span className="block text-2xs font-medium uppercase tracking-widest text-muted-foreground">
+        <span className="mt-1 block text-2xs font-medium uppercase tracking-widest text-muted-foreground">
           {eyebrow}
         </span>
       ) : null}
-      <h1 className="mt-1 text-xl font-semibold text-foreground">{title}</h1>
       {description ? (
         <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-muted-foreground">{description}</p>
       ) : null}

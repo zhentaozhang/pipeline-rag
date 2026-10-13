@@ -59,7 +59,7 @@ export const AdminDashboardView: React.FC = () => {
   const recent = data?.documents.slice(0, 6) ?? [];
 
   return (
-    <div className="mx-auto flex w-full max-w-7xl flex-col gap-4">
+    <div className="flex flex-col gap-4">
       <AdminPageHeader
         eyebrow="流水线总览"
         title="文档处理流水线"

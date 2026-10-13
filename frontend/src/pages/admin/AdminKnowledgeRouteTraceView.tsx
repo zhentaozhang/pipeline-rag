@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { manageApi } from '../../lib/api';
 import type { RouteTrace } from '../../types/api';
 import { Button } from '../../components/ui/Button';
-import { FilterBar, FilterField, FilterSearch, FilterSelect } from '../../components/ui/FilterBar';
+import { FilterBar, FilterSearch, FilterSelect } from '../../components/ui/FilterBar';
 import { AdminPageHeader } from '../../components/admin/AdminPageHeader';
 import { useAsyncData } from '../../lib/useAsyncData';
 import { useUrlFilters } from '../../lib/useUrlFilters';
@@ -50,7 +50,7 @@ export const AdminKnowledgeRouteTraceView: React.FC = () => {
   const applied = Boolean(conversationId || filters.mode || filters.status);
 
   return (
-    <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-4">
+    <div className="flex flex-col gap-4">
       <AdminPageHeader
         eyebrow="路由追踪"
         title="路由追踪"
@@ -98,9 +98,11 @@ export const AdminKnowledgeRouteTraceView: React.FC = () => {
             { value: '3', label: '失败' },
           ]}
         />
-        <FilterField label="本页条数">
-          <span className="flex h-9 items-center text-xs text-muted-foreground">共 {total} 条</span>
-        </FilterField>
+        {/* 原来这里用 FilterField 包了一句"共 N 条"：一个 label + 一个不是控件的 span，
+            读屏会把它念成表单字段。计数属于结果，不该长在筛选栏里。 */}
+        <span className="pb-1.5 text-xs text-muted-foreground" role="status">
+          共 {total} 条
+        </span>
       </FilterBar>
 
       <div className="flex min-h-0 flex-col gap-4 md:flex-row">

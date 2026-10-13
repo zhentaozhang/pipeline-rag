@@ -155,7 +155,9 @@ export const AdminDocumentDetailView: React.FC = () => {
           </TabsContent>
 
           <TabsContent value="chunk">
+            {/* 同上：换文档即重建面板，避免沿用上一份文档的分页/关键词 */}
             <ChunkEditor
+              key={documentId}
               documentId={documentId}
               indexReady={indexReady}
               onBuildIndex={() => patchFilters({ tab: 'execution' })}

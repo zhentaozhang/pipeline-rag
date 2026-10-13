@@ -75,6 +75,18 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* 对话框入场：替代原项目里不存在的 tailwindcss-animate 类名（animate-in 等） */
+@keyframes confirm-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .dark {
   /* Semantic Colors for Dark Mode (Warm Dark) */
   --color-background: #0A0A0A;

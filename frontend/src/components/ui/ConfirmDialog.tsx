@@ -84,7 +84,9 @@ export function ConfirmDialog({
         aria-describedby={description ? descId : undefined}
         className={cn(
           "relative w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-xl",
-          "animate-in fade-in-0 zoom-in-95"
+          // 这里原来写的是 tailwindcss-animate 的 animate-in / zoom-in-95，但本项目的
+          // Tailwind v4 并没有装那个插件 —— 两个类名一直是不存在的空规则。改成原生动画。
+          "animate-[confirm-in_120ms_ease-out]"
         )}
       >
         <h2 id={titleId} className="text-sm font-medium text-foreground">

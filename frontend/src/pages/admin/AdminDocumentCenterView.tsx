@@ -34,8 +34,15 @@ export const AdminDocumentCenterView: React.FC = () => {
   );
 
   const records = data?.records ?? [];
+  /**
+   * 有效选中文档 = 「用户点过且仍在新结果里」的那个；否则退回第一条。
+   *
+   * 用派生而不是 effect + setState：刷新后原选中文档被删除/被搜索词过滤时，
+   * 右侧不会退回"还没有选中文档"而左侧还亮着一行（状态自相矛盾）；
+   * 首次进入也直接落在第一份文档上，省掉一次无意义的点击。
+   */
   const selected: ManageDocument | null =
-    records.find((item) => normalizeCode(item.documentId) === normalizeCode(selectedId)) ?? null;
+    records.find((item) => normalizeCode(item.documentId) === normalizeCode(selectedId)) ?? records[0] ?? null;
   const activeId = selected ? normalizeCode(selected.documentId) : '';
 
   const refreshDetail = () => refetch();

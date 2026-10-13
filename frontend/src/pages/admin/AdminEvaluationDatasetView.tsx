@@ -50,7 +50,11 @@ export const AdminEvaluationDatasetView: React.FC = () => {
     );
   }, [records, keyword]);
 
-  const page = Math.max(1, Number(filters.page) || 1);
+  // 页号要夹在有效范围内：搜索把 10 页结果缩到 1 页时，URL 里的 page=8 会让表格变成空白，
+  // 而空态写的是"没有匹配的样本" —— 用户以为搜错了，其实只是页码越界。
+  const requestedPage = Math.max(1, Number(filters.page) || 1);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const page = Math.min(requestedPage, pageCount);
   const pageRows = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   const pending = records.filter((item) => Number(item.status ?? 1) === 1).length;
   const done = records.filter((item) => Number(item.status ?? 1) === 2).length;

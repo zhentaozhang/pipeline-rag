@@ -3,6 +3,7 @@ import { FileText, Plus } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import type { ManageDocument } from '../../../types/api';
 import { AdminStatusBadge } from '../AdminStatusBadge';
+import { hasCode } from '../../../lib/manageFormat';
 import { Badge } from '../../../components/ui/Badge';
 import { Button } from '../../../components/ui/Button';
 import { EmptyState } from '../../../components/ui/EmptyState';
@@ -20,7 +21,9 @@ interface Props {
 /** 文档画像的候选列表：点卡片看画像，未完成的文档会标出来 */
 export const ProfileDocumentGrid: React.FC<Props> = ({ docs, loading, error, keyword, onRetry, onSelect }) => {
   const navigate = useNavigate();
-  if (loading) {
+  // 重新取数时保留已有卡片（只刷新数据），只有首次加载才显示骨架：
+  // 否则每次点"刷新文档"整块列表闪成三块灰条，滚动位置也会丢。
+  if (loading && docs.length === 0) {
     return (
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
         {[0, 1, 2].map((key) => (
@@ -82,7 +85,7 @@ export const ProfileDocumentGrid: React.FC<Props> = ({ docs, loading, error, key
               <AdminStatusBadge type="parse" label={doc.parseStatusName || '解析状态未知'} />
             </span>
             <span className="flex flex-wrap items-center gap-1.5">
-              {doc.indexStatus === 3 ? (
+              {hasCode(doc.indexStatus, 3) ? (
                 <Badge variant="success">画像可用</Badge>
               ) : (
                 <Badge variant="warning">画像未完成</Badge>

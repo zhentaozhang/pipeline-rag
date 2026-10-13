@@ -134,6 +134,7 @@ export const DocumentTable: React.FC<DocumentTableProps> = ({
               disabled={disabled}
               title={deleteHint(item, deletingId)}
               loading={deleting}
+              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
             >
               <Trash2 size={13} aria-hidden="true" />
               删除

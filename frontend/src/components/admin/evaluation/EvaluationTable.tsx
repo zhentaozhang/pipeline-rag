@@ -4,17 +4,9 @@ import type { EvaluationDataset } from '../../../types/api';
 import { Button } from '../../../components/ui/Button';
 import { DataTable, TablePagination, type DataTableColumn } from '../../../components/ui/DataTable';
 import { IconButton } from '../../../components/ui/IconButton';
-import { AdminStatusBadge, type AdminStatusTone } from '../AdminStatusBadge';
+import { AdminStatusBadge } from '../AdminStatusBadge';
 import { ScoreCell } from './ScoreCell';
-
-/** 后端 status：1 待评估 / 2 已评估 / 3 评估中 */
-const statusMeta = (value: unknown): { label: string; tone: AdminStatusTone } => {
-  const code = Number(value ?? 1);
-  if (code === 2) return { label: '已评估', tone: 'success' };
-  if (code === 3) return { label: '评估中', tone: 'primary' };
-  if (code === 1) return { label: '待评估', tone: 'default' };
-  return { label: '未知', tone: 'default' };
-};
+import { evaluationStatusMeta } from './statusMeta';
 
 interface Props {
   rows: EvaluationDataset[];
@@ -60,7 +52,7 @@ export const EvaluationTable: React.FC<Props> = ({
       header: '状态',
       align: 'center',
       render: (row) => {
-        const meta = statusMeta(row.status);
+        const meta = evaluationStatusMeta(row.status);
         return <AdminStatusBadge label={meta.label} tone={meta.tone} />;
       },
     },

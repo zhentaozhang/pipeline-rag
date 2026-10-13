@@ -3,6 +3,8 @@ import { Play } from 'lucide-react';
 import type { EvaluationDataset } from '../../../types/api';
 import { Button } from '../../ui/Button';
 import { DataTable, type DataTableColumn } from '../../ui/DataTable';
+import { AdminStatusBadge } from '../AdminStatusBadge';
+import { evaluationStatusMeta } from '../evaluation/statusMeta';
 
 interface Props {
   rows: EvaluationDataset[];
@@ -25,15 +27,11 @@ export const EvaluationQuickTable: React.FC<Props> = ({ rows, loading, runningId
       key: 'status',
       header: '状态',
       align: 'center',
+      // 状态徽标用共享组件 + 共享映射，不再自己画一套（原来这里的三个 class 与
+      // AdminStatusBadge 的 tone 样式已经漂移：边框透明度、字体粗细都不一样）
       render: (row) => {
-        const status = Number(row.status ?? 1);
-        const map: Record<number, { label: string; className: string }> = {
-          1: { label: '待评估', className: 'border-border text-muted-foreground' },
-          2: { label: '已评估', className: 'border-success/30 text-success' },
-          3: { label: '评估中', className: 'border-primary/30 text-primary' },
-        };
-        const view = map[status] ?? map[1];
-        return <span className={`inline-flex rounded-md border px-1.5 py-px text-2xs ${view.className}`}>{view.label}</span>;
+        const meta = evaluationStatusMeta(row.status);
+        return <AdminStatusBadge label={meta.label} tone={meta.tone} />;
       },
     },
     {

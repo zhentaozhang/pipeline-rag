@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import { manageApi } from '../../lib/api';
 import type { KnowledgeScope, KnowledgeTopic } from '../../types/api';
@@ -16,7 +16,6 @@ import { useAsyncData } from '../../lib/useAsyncData';
 import { useUrlFilters } from '../../lib/useUrlFilters';
 import { toast } from '../../lib/toast';
 import { loadFailure, actionFailure } from '../../components/admin/adminFormat';
-import { useState } from 'react';
 
 const TAB_LIST = [
   { key: 'scope', label: '知识范围', step: '01', hint: '系统划定的大领域划分' },
@@ -54,13 +53,32 @@ export const AdminKnowledgeRouteView: React.FC = () => {
     ]);
     const scopes = Array.isArray(scopeRows) ? scopeRows : [];
     const topics = Array.isArray(topicRows) ? topicRows : [];
-    // 关联总数要把每个主题都查一遍，主题多时比较慢，所以放在同一批里一次拿完
-    const relations = await Promise.all(
-      topics.map((topic) => manageApi.listTopicDocuments({ topicCode: topic.topicCode }).catch(() => []))
-    );
-    const relationCount = relations.reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
-    return { scopes, topics, documentTotal: Number(docPage?.total ?? 0), relationCount };
+    return { scopes, topics, documentTotal: Number(docPage?.total ?? 0), relationCount: 0 };
   }, []);
+
+  /**
+   * 关联总数没有聚合接口，只能按主题逐个查。之前把它放在上面的 Promise.all 里、
+   * 锁住整页的 loading：主题一多就是 N 个并发请求，首屏要等最慢的那个。
+   * 现在三段主数据先渲染，关联数在后台补齐（统计口径没变，只是不再阻塞首屏）。
+   */
+  const [relationCount, setRelationCount] = useState<number | null>(null);
+  const topicsKey = (data?.topics ?? []).map((topic) => topic.topicCode).join(',');
+  useEffect(() => {
+    if (!data) return;
+    let cancelled = false;
+    const topics = data.topics ?? [];
+    Promise.all(topics.map((topic) => manageApi.listTopicDocuments({ topicCode: topic.topicCode }).catch(() => [])))
+      .then((lists) => {
+        if (cancelled) return;
+        setRelationCount(lists.reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0));
+      })
+      .catch(() => {
+        if (!cancelled) setRelationCount(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [data, topicsKey]);
 
   const scopes = data?.scopes ?? [];
   const topics = data?.topics ?? [];
@@ -69,7 +87,7 @@ export const AdminKnowledgeRouteView: React.FC = () => {
         { label: '知识范围', value: String(scopes.length), hint: '领域划分数量' },
         { label: '知识主题', value: String(topics.length), hint: '可回答单元总数' },
         { label: '文档画像', value: String(data.documentTotal), hint: '已接入的文档数' },
-        { label: '有效关联', value: String(data.relationCount), hint: '主题文档绑定数' },
+        { label: '有效关联', value: relationCount === null ? '统计中…' : String(relationCount), hint: '主题文档绑定数' },
       ]
     : [];
 
@@ -92,7 +110,7 @@ export const AdminKnowledgeRouteView: React.FC = () => {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-7xl flex-col gap-4">
+    <div className="flex flex-col gap-4">
       <AdminPageHeader
         eyebrow="路由配置"
         title="路由配置"

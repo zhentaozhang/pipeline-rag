@@ -90,10 +90,18 @@ export const AdminLayout: React.FC = () => {
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 overflow-y-auto">
-        {/* 单个后台页面崩了不该把整个后台导航一起带走 */}
-        <ErrorBoundary>
-          <Outlet />
-        </ErrorBoundary>
+        {/*
+          宽度与留白只在这里定义一次。之前 14 个后台视图各写一份：
+          Dashboard / KnowledgeRoute 是 max-w-7xl，RouteTrace 是 max-w-[1600px]，
+          其余完全不限宽 —— 1320px 的导航栏配 2560px 的内容区，切换页面时标题会横向跳。
+          需要更宽/更窄的页面用 <AdminPageHeader width> 之外的容器自行覆盖。
+        */}
+        <div className="mx-auto w-full max-w-[1600px] px-4 py-5 sm:px-6 lg:px-8">
+          {/* 单个后台页面崩了不该把整个后台导航一起带走 */}
+          <ErrorBoundary>
+            <Outlet />
+          </ErrorBoundary>
+        </div>
       </main>
     </div>
   );
