@@ -234,6 +234,7 @@ class NavigationIndexer:
             )
             return []
 
+
 class ElasticsearchDocumentNavigationIndexService:
     """导航索引的读/删服务（原 app/infra/es_services.py）。
 

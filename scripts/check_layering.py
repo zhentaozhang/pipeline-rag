@@ -62,7 +62,9 @@ class ImportCollector(ast.NodeVisitor):
         if target:
             self.edges.append((self.module, target, node.lineno, self._level()))
             for alias in node.names:
-                self.edges.append((self.module, f"{target}.{alias.name}", node.lineno, self._level()))
+                self.edges.append(
+                    (self.module, f"{target}.{alias.name}", node.lineno, self._level())
+                )
         self.generic_visit(node)
 
     def _level(self) -> str:
@@ -104,7 +106,9 @@ def collect() -> dict:
 
 def package_matrix(edges: list[dict]) -> dict:
     """包级：双向依赖 + 每条边的条数（区分模块级 / 函数内）。"""
-    directed: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: {"module": 0, "function": 0})
+    directed: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: {"module": 0, "function": 0}
+    )
     for edge in edges:
         src, dst = _package_of(edge["src"]), _package_of(edge["dst"])
         if src == dst or dst == "app":

@@ -100,6 +100,7 @@ class RouteESRepository:
             logger.warning("ES fallback document route failed", exc_info=True)
         return []
 
+
 class ElasticsearchKnowledgeRouteIndexService:
     """知识路由索引的检索/删除服务（原 app/infra/es_services.py）。
 

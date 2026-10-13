@@ -191,4 +191,3 @@ def clip_tail_with_ellipsis(text: str | None, max_chars: int) -> str:
     if clipped:
         return clipped
     return "…" if safe_text(text) else ""
-
