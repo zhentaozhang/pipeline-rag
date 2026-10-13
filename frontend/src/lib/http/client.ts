@@ -173,10 +173,17 @@ async function requestCore(path: string, options: CoreOptions = {}): Promise<Res
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-  // 外部 signal（组件卸载）与超时共用一个 controller
-  if (init.signal) {
-    if (init.signal.aborted) controller.abort();
-    else init.signal.addEventListener('abort', () => controller.abort(), { once: true });
+  // 外部 signal（组件卸载）与超时共用一个 controller。
+  // 监听器必须在 finally 里摘掉：{ once: true } 只在真的 abort 时自动移除，
+  // 正常完成的请求会把闭包一直挂在那个 AbortSignal 上（页面级 signal 尤其明显）。
+  const externalSignal = init.signal;
+  let forwardAbort: (() => void) | null = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else {
+      forwardAbort = () => controller.abort();
+      externalSignal.addEventListener('abort', forwardAbort, { once: true });
+    }
   }
 
   try {
@@ -212,6 +219,7 @@ async function requestCore(path: string, options: CoreOptions = {}): Promise<Res
     return response;
   } finally {
     clearTimeout(timeoutId);
+    if (externalSignal && forwardAbort) externalSignal.removeEventListener('abort', forwardAbort);
   }
 }
 

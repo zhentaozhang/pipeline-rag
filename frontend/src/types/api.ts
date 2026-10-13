@@ -20,6 +20,7 @@ export type {
   StreamRequest,
   ChannelExecution,
   RetrievalResult,
+  Message,
 } from './chat';
 
 export type {

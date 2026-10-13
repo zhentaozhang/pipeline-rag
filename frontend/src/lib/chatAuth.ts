@@ -2,6 +2,7 @@
 
 export const CHAT_TOKEN_KEY = 'pipeline-rag-chat-token';
 export const CHAT_IDENTITY_KEY = 'pipeline-rag-chat-identity';
+const CHAT_TOKEN_EXPIRES_KEY = 'pipeline-rag-chat-token-expires';
 
 export interface ChatIdentity {
   tenantId: string;
@@ -34,7 +35,15 @@ export function getChatIdentity(): ChatIdentity | null {
 }
 
 export function saveChatAuth(payload: ChatAuthPayload): void {
+  // 令牌只给了有效期（分钟），之前被直接丢掉：过期后接口才开始 401，
+  // 用户表现为"用着用着突然被踢回登录页"，而不是登录时就知道会过期。
   window.localStorage.setItem(CHAT_TOKEN_KEY, payload.token);
+  if (payload.tokenExpireMinutes) {
+    const expiresAt = Date.now() + Number(payload.tokenExpireMinutes) * 60_000;
+    window.localStorage.setItem(CHAT_TOKEN_EXPIRES_KEY, String(expiresAt));
+  } else {
+    window.localStorage.removeItem(CHAT_TOKEN_EXPIRES_KEY);
+  }
   const identity: ChatIdentity = {
     tenantId: payload.tenantId,
     userId: payload.userId,
@@ -47,11 +56,15 @@ export function saveChatAuth(payload: ChatAuthPayload): void {
 
 export function clearChatAuth(): void {
   window.localStorage.removeItem(CHAT_TOKEN_KEY);
+  window.localStorage.removeItem(CHAT_TOKEN_EXPIRES_KEY);
   window.localStorage.removeItem(CHAT_IDENTITY_KEY);
 }
 
+/** 过期的本地令牌视为未登录：否则路由守卫会放行，进去之后每个接口都 401 再弹回登录页 */
 export function isChatAuthenticated(): boolean {
-  return !!getChatToken();
+  if (!getChatToken()) return false;
+  const expiresAt = Number(window.localStorage.getItem(CHAT_TOKEN_EXPIRES_KEY) || 0);
+  return !expiresAt || Date.now() < expiresAt;
 }
 
 export function isChatAuthRequired(): boolean {

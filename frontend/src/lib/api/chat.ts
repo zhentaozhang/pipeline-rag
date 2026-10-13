@@ -159,30 +159,9 @@ export const chatApi = {
     });
   },
 
-  getStageBenchmarks() {
-    return requestApiEnvelope('/api/chat/stage/benchmarks', {
-      method: 'POST',
-      body: {}
-    });
-  },
-
-  getRagasEvaluation(conversationId: string, exchangeId: string | number) {
-    return requestApiEnvelope('/api/chat/exchange/evaluation', {
-      method: 'POST',
-      body: {
-        conversationId,
-        exchangeId: String(exchangeId)
-      }
-    });
-  },
-
-  getRagasEvaluationSummary() {
-    return requestApiEnvelope('/api/chat/evaluation/summary', {
-      method: 'POST',
-      body: {}
-    });
-  },
-
+  // 曾经这里有 getStageBenchmarks / getRagasEvaluation / getRagasEvaluationSummary 三个封装，
+  // 全仓 0 调用（指标页用的是 /manage/metrics/benchmarks，评估分数走评估数据集接口）。
+  // 留着它们只会让下一个人以为这几个接口还在用。
   submitFeedback(
     conversationId: string,
     exchangeId: string | number,

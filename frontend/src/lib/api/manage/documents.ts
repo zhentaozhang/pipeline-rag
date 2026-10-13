@@ -114,13 +114,6 @@ export const documentApi = {
     });
   },
 
-  queryDocumentChunkDetail(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return requestApiEnvelope('/manage/document/chunk/detail/query', {
-      method: 'POST',
-      body: stringifyManageValue(payload)
-    });
-  },
-
   queryTaskLogs(payload: Record<string, unknown>): Promise<{ logs: unknown[] }> {
     return requestApiEnvelope<{ logs: unknown[] }>('/manage/document/task/log/query', {
       method: 'POST',
@@ -128,10 +121,4 @@ export const documentApi = {
     });
   },
 
-  retryDocument(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return requestApiEnvelope('/manage/document/retry', {
-      method: 'POST',
-      body: stringifyManageValue(payload)
-    });
-  }
 };
