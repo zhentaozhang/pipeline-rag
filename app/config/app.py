@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.config.base import _ENV_FILE
 
+
 class AppSettings(BaseSettings):
     """FastAPI 应用基础配置"""
 
@@ -33,6 +34,7 @@ class AppSettings(BaseSettings):
     ]
 
     model_config = SettingsConfigDict(env_prefix="APP_", env_file=_ENV_FILE, extra="ignore")
+
 
 class PreviewModeSettings(BaseSettings):
     """线上演示只读模式"""

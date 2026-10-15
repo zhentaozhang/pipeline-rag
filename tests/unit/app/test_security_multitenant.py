@@ -9,11 +9,13 @@ from app.chat.access import (
     require_owned_session,
 )
 from app.common.exceptions import PipelineRAGFrameException
+from app.common.tenant import Identity
 from app.config import get_settings
 from app.db.models.conversation import ConversationSession
 from app.document.governance import DocumentGovernanceService
 
 settings = get_settings()
+
 
 class _Result:
     def __init__(self, row):
@@ -22,12 +24,14 @@ class _Result:
     def scalar_one_or_none(self):
         return self._row
 
+
 class _DB:
     def __init__(self, row):
         self._row = row
 
     async def execute(self, _stmt):
         return _Result(self._row)
+
 
 def _session(tenant="demo_tenant", owner="emp_001") -> ConversationSession:
     return ConversationSession(
@@ -39,13 +43,16 @@ def _session(tenant="demo_tenant", owner="emp_001") -> ConversationSession:
         created_at=None,
     )
 
+
 def _identity(tenant="demo_tenant", user="emp_001", role="end_user") -> Identity:
     return Identity(tenant_id=tenant, user_id=user, role=role, authenticated=True)
+
 
 @pytest.fixture(autouse=True)
 def enable_multi_tenant(monkeypatch):
     monkeypatch.setattr(settings.security, "multi_tenant_enabled", True)
     yield
+
 
 @pytest.mark.asyncio
 async def test_cross_tenant_access_raises_404():
@@ -60,6 +67,7 @@ async def test_cross_tenant_access_raises_404():
         await require_owned_session(db, "conv_101", ident)
     assert exc_info.value.code == 404
 
+
 @pytest.mark.asyncio
 async def test_cross_user_access_same_tenant_raises_404():
     """Verify regular user cannot access another user's session even in same tenant."""
@@ -69,6 +77,7 @@ async def test_cross_user_access_same_tenant_raises_404():
     with pytest.raises(PipelineRAGFrameException) as exc_info:
         await require_owned_session(db, "conv_101", ident)
     assert exc_info.value.code == 404
+
 
 @pytest.mark.asyncio
 async def test_session_ownership_enforcement():
@@ -85,7 +94,7 @@ async def test_session_ownership_enforcement():
         await require_owned_session(db, "conv_101", other_ident)
     assert exc_info.value.code == 404
 
-@pytest.mark.asyncio
+
 @pytest.mark.asyncio
 async def test_document_governance_retires_and_purges_cache():
     """Verify document retirement marks status=deprecated and invokes cache invalidation."""

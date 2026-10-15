@@ -119,9 +119,57 @@ class DocumentRetrieveRequestFactory:
 
         return plan
 
+    def _build_query_augmentation(
         self,
+        normalized_question: str,
+        plan: ExecutionPlan,
         sub_q_hints: list[str] | None = None,
         sub_q_keywords: list[str] | None = None,
+    ) -> tuple[str, list[str]]:
+        """构建检索查询增强：合并导航提示、历史上下文和搜索关键词。"""
+        # 搜索关键词（来自查询改写、SubQuestion keywords 与执行计划）
+        raw_hints = list(sub_q_hints or []) + list(sub_q_keywords or []) + list(plan.keywords or [])
+        keyword_hints = [h.strip() for h in raw_hints if h.strip()]
+        keyword_hints = list(dict.fromkeys(keyword_hints))[:5]
+
+        # 导航提示
+        navigation_hints: list[str] = []
+        if plan.navigation_decision:
+            nav = plan.navigation_decision
+            if nav.structure_anchor:
+                title = nav.structure_anchor.section_title
+                if title:
+                    navigation_hints.append(title)
+            if nav.item_anchor and nav.item_anchor.item_index is not None:
+                navigation_hints.append(f"第{nav.item_anchor.item_index}步")
+                navigation_hints.append(f"第{nav.item_anchor.item_index}项")
+        navigation_hints = list(dict.fromkeys([h.strip() for h in navigation_hints if h.strip()]))[
+            :4
+        ]
+
+        if not self._looks_like_short_follow_up(normalized_question):
+            all_hints = keyword_hints + navigation_hints
+            if not all_hints:
+                return normalized_question, self._extract_meaningful_terms(normalized_question)
+            retrieval_query = f"{normalized_question} {' '.join(all_hints)}"
+            query_hints = all_hints + self._extract_meaningful_terms(normalized_question)
+            return retrieval_query, list(dict.fromkeys(query_hints))[:8]
+
+        # 短追问 + 历史上下文增强
+        history_hints: list[str] = []
+        if plan.history_planning_context:
+            ctx = plan.history_planning_context
+            history_hints = [h.strip() for h in (ctx.retrieval_hints or []) if h.strip()]
+            history_hints = list(dict.fromkeys(history_hints))[:4]
+
+        all_hints = keyword_hints + history_hints + navigation_hints
+        if not all_hints:
+            return normalized_question, self._extract_meaningful_terms(normalized_question)
+
+        retrieval_query = f"{normalized_question} {' '.join(all_hints)}"
+        query_context_hints = all_hints + self._extract_meaningful_terms(normalized_question)
+        return retrieval_query, list(dict.fromkeys(query_context_hints))[:8]
+
     def _build_filters(self, question: str) -> dict:
         """从问题中提取过滤维度。"""
         if not question or not question.strip():

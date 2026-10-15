@@ -43,6 +43,135 @@ class KeywordRetrievalChannel:
     """
 
     @staticmethod
+    def _build_es_query(query_text: str, sub_q: SubQuestion, limit: int) -> dict:
+        from app.rag.query_tokens import extract_query_tokens
+
+        tokens = extract_query_tokens(query_text)
+        should_clauses: list[dict[str, Any]] = [
+            {
+                "multi_match": {
+                    "query": query_text,
+                    "fields": [
+                        "sectionPath^3",
+                        "documentName^2",
+                        "knowledgeScopeName^1",
+                        "chunkText",
+                    ],
+                    "type": "best_fields",
+                    # operator=or：中文整句 phrase 几乎不可能命中（实测 78/78 零命中），
+                    # 改成"部分词命中即可"，再用 minimum_should_match 控制下限。
+                    "operator": "or",
+                    "minimum_should_match": getattr(
+                        settings.rag, "keyword_minimum_should_match", "2<60%"
+                    ),
+                }
+            }
+        ]
+        # 结构化精确值：编号/子条款/文档名/职级/城市类别，各自独立加权
+        for clause in tokens.clauses:
+            should_clauses.append(
+                {"match_phrase": {"sectionPath": {"query": f"第{clause}条", "boost": 8.0}}}
+            )
+            should_clauses.append(
+                {"match_phrase": {"chunkText": {"query": f"第{clause}条", "boost": 4.0}}}
+            )
+        for subclause in tokens.subclauses:
+            should_clauses.append(
+                {"match_phrase": {"chunkText": {"query": subclause, "boost": 6.0}}}
+            )
+        for doc_name in tokens.doc_names:
+            should_clauses.append(
+                {"match_phrase": {"documentName": {"query": doc_name, "boost": 5.0}}}
+            )
+        for grade in tokens.grades:
+            should_clauses.append({"match": {"chunkText": {"query": grade, "boost": 3.0}}})
+        for city_class in tokens.city_classes:
+            should_clauses.append(
+                {"match": {"chunkText": {"query": f"{city_class}类城市", "boost": 2.0}}}
+            )
+        # 派生 keyword 字段的精确 term：编号在语料里是闭集，term 命中比 phrase 更可靠
+        for clause in tokens.clauses:
+            should_clauses.append({"term": {"clauseNumber": {"value": clause, "boost": 10.0}}})
+        for subclause in tokens.subclauses:
+            should_clauses.append(
+                {"term": {"subClauseNumbers": {"value": subclause, "boost": 8.0}}}
+            )
+        for doc_name in tokens.doc_names:
+            should_clauses.append(
+                {"term": {"docNameKeyword": {"value": doc_name.lower(), "boost": 6.0}}}
+            )
+        for grade in tokens.grades:
+            should_clauses.append({"term": {"gradeCodes": {"value": grade, "boost": 4.0}}})
+        for city_class in tokens.city_classes:
+            should_clauses.append({"term": {"cityClasses": {"value": city_class, "boost": 3.0}}})
+
+        # 针对改写提取的关键词单独注入 should 加权匹配，避免污染主查询语法
+        if getattr(sub_q, "query_context_hints", None):
+            for kw in sub_q.query_context_hints[:5]:
+                if kw and kw != query_text:
+                    should_clauses.append({"match": {"chunkText": {"query": kw, "boost": 2.0}}})
+
+        # 过滤条件值类型混杂（str / int / list），显式标注避免被首个子句收敛成 str
+        filter_clauses: list[dict[str, Any]] = []
+        # 租户过滤必须 fail-closed：缺失/空白时收敛到 default，避免跨租户检索。
+        filter_clauses.append({"term": {"tenantId": (sub_q.tenant_id or "").strip() or "default"}})
+        if sub_q.doc_ids:
+            filter_clauses.append(
+                {
+                    "terms": {
+                        "documentId": [d for d in (safe_int(x) for x in sub_q.doc_ids) if d != 0]
+                    }
+                }
+            )
+        if sub_q.structure_node_id is not None:
+            filter_clauses.append({"term": {"structureNodeId": sub_q.structure_node_id}})
+        if sub_q.section_path:
+            filter_clauses.append({"match_phrase": {"sectionPath": sub_q.section_path}})
+        if sub_q.canonical_path:
+            filter_clauses.append({"prefix": {"canonicalPath": sub_q.canonical_path}})
+        if sub_q.item_index is not None:
+            filter_clauses.append({"term": {"itemIndex": sub_q.item_index}})
+        if sub_q.document_name_hints:
+            name_should = []
+            for hint in sub_q.document_name_hints:
+                name_should.append({"match_phrase": {"documentName": hint}})
+            filter_clauses.append({"bool": {"should": name_should, "minimum_should_match": 1}})
+        if sub_q.business_category_hints:
+            filter_clauses.append({"terms": {"businessCategory": sub_q.business_category_hints}})
+        if sub_q.document_tag_hints:
+            filter_clauses.append({"terms": {"documentTags": sub_q.document_tag_hints}})
+
+        # 文档生命周期与类型下推过滤：status_filter 显式指定时优先；
+        # 否则 include_deprecated is not True（None/False）时只看现行有效文档。
+        # 统一判据与向量通道一致：None 与 False 等价（默认仅召回 active），仅 True 放行作废文档。
+        if getattr(sub_q, "status_filter", None):
+            filter_clauses.append({"term": {"status": sub_q.status_filter}})
+        elif getattr(sub_q, "include_deprecated", None) is not True:
+            filter_clauses.append(
+                {
+                    "bool": {
+                        "should": [
+                            {"term": {"status": "active"}},
+                            {"bool": {"must_not": {"exists": {"field": "status"}}}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                }
+            )
+        if getattr(sub_q, "doc_type", None):
+            filter_clauses.append({"term": {"docType": sub_q.doc_type}})
+
+        return {
+            "query": {
+                "bool": {
+                    "filter": filter_clauses,
+                    "should": should_clauses,
+                    "minimum_should_match": 1,
+                }
+            },
+            "size": limit,
+        }
+
     async def retrieve(self, sub_q: SubQuestion) -> list[Evidence]:
         self.last_error = ""
         if not sub_q.text or not sub_q.text.strip():

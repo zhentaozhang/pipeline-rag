@@ -25,6 +25,24 @@ logger = structlog.get_logger(__name__)
 class QueryRewriteStage(Stage[PrepareContext, "ExecutionPlan"]):
     async def process(self, ctx: PrepareContext) -> StageResult[PrepareContext, ExecutionPlan]:
         # ── P0-1b 意图分流 · 规则快速路径（0ms）───────────────────────────
+        if ctx.chat_mode == ChatQueryMode.AUTO_DOCUMENT:
+            from app.orchestrator.intent_detector import (
+                looks_like_capability_question,
+                looks_like_open_chat_question,
+            )
+
+            # 快路径：规则特征命中（0ms，含能力询问与开放提问）
+            if looks_like_capability_question(ctx.question) or looks_like_open_chat_question(
+                ctx.question, ctx.requires_fresh_search
+            ):
+                logger.info(
+                    "intent rule-redirected to agent/tool path",
+                    question=ctx.question[:80],
+                    path="rule_fast_path",
+                )
+                plan = PlanBuilder.build_open_chat_plan(ctx)
+                return StageResult(signal=StageSignal.TERMINATE, plan=plan)
+
         # ── 查询改写与语义意图判定（统一由 ChatQueryRewriteService 完成）───────
         rewrite_service = ChatQueryRewriteService()
         preflight = getattr(ctx, "preflight", None)
@@ -69,4 +87,5 @@ class QueryRewriteStage(Stage[PrepareContext, "ExecutionPlan"]):
         )
         ctx.rewrite_sub_questions = sub_qs if sub_qs else [ctx.rewritten_question]
         ctx.keywords = list(getattr(rewrite_result, "keywords", None) or [])
+
         return StageResult(signal=StageSignal.CONTINUE, context=ctx)
