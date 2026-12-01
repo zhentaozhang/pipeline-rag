@@ -1,5 +1,5 @@
 # 阶段 1: builder (安装依赖)
-FROM python:3.12-slim AS builder
+FROM python:3.15-slim AS builder
 
 # 安装 uv
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
@@ -27,7 +27,7 @@ ENV UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX}
 RUN uv sync --frozen --no-install-project
 
 # 阶段 2: runtime (运行环境)
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
