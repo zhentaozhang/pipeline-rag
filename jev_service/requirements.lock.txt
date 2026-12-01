@@ -107,7 +107,7 @@ networkx==3.7
     # via
     #   -c jev_service/requirements.constraints.txt
     #   torch
-numpy==2.5.4
+numpy==2.5.5
     # via
     #   -c jev_service/requirements.constraints.txt
     #   accelerate
