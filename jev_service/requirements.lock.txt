@@ -131,7 +131,7 @@ pydantic==2.14.1
     #   -c jev_service/requirements.constraints.txt
     #   -r jev_service/requirements.txt
     #   fastapi
-pydantic-core==2.50.1
+pydantic-core==2.50.5
     # via
     #   -c jev_service/requirements.constraints.txt
     #   pydantic
